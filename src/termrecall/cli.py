@@ -64,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{status,snapshot,list,restore,discard,doctor,setup,autostart,uninstall,chooser}",
+        metavar="{status,snapshot,list,restore,sessions,discard,doctor,setup,autostart,uninstall,chooser}",
     )
     commands.add_parser("status", help="show service and durability status")
     commands.add_parser("snapshot", help="synchronously save current state")
@@ -76,6 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
     restore.add_argument("--directory-only", action="store_true", help="never rerun commands")
     restore.add_argument("--backend", choices=("auto", "capture", "timestamp"), default="auto",
         help="session source: auto = background server if running, else timestamp fallback; capture = background server only; timestamp = tool stores only, no server")
+    restore.add_argument("--confirm-all-history", action="store_true",
+        help="allow --all to select every historical session in timestamp mode")
     discard = commands.add_parser("discard", help="permanently discard one recovery workspace")
     discard.add_argument("workspace")
     discard.add_argument("--yes", action="store_true", help="skip typed confirmation")
@@ -394,7 +396,6 @@ def _restore_from_timestamp(args: argparse.Namespace, stdin: TextIO, stdout: Tex
     from pathlib import Path
     from termrecall.backends import candidates_from_timestamp, relative_time
     from termrecall.adapters.base import LaunchItem
-    import shlex
     from termrecall.adapters.registry import create_adapter, detect_adapter
 
     cands = candidates_from_timestamp(Path.home())
@@ -413,8 +414,17 @@ def _restore_from_timestamp(args: argparse.Namespace, stdin: TextIO, stdout: Tex
         if c.summary:
             print(f"     {label[:70]}", file=stdout)
 
-    # Select which to restore.
+    # Select exactly the sessions to restore.  The list already contains every
+    # historical session, so the selected numbers are authoritative; do not ask
+    # the user a second, ambiguous per-folder question.
+    if getattr(args, "retry", None):
+        print("timestamp backend does not support --retry; use the capture backend", file=stderr)
+        return EXIT_FAILURE
     if getattr(args, "all", False):
+        if not getattr(args, "confirm_all_history", False):
+            print("refusing --all in timestamp mode: it selects historical sessions", file=stderr)
+            print("select specific numbers, or add --confirm-all-history deliberately", file=stderr)
+            return EXIT_REFUSED
         chosen = list(range(1, len(cands) + 1))
     else:
         if not stdin.isatty():
@@ -430,36 +440,14 @@ def _restore_from_timestamp(args: argparse.Namespace, stdin: TextIO, stdout: Tex
         except ValueError:
             print("invalid selection", file=stderr)
             return EXIT_FAILURE
+        if not chosen or len(chosen) != len(set(chosen)):
+            print("invalid selection: duplicate or empty session number", file=stderr)
+            return EXIT_FAILURE
         if any(i < 1 or i > len(cands) for i in chosen):
             print("selection out of range", file=stderr)
             return EXIT_FAILURE
 
-    # For each chosen session, if multiple sessions exist in that cwd, offer
-    # the picker so the user can pick a specific one (not just the default).
-    selected: list = []
-    for num in chosen:
-        c = cands[num - 1]
-        # If multiple sessions exist in this folder+tool, offer the shared
-        # picker so the user can choose which to resume.
-        from termrecall.sessions import find_sessions_for_cwd
-        matches = [m for m in find_sessions_for_cwd(c.cwd) if m.tool == c.tool]
-        chosen_session = _pick_session(matches, stdin, stdout)
-        if chosen_session is not None and chosen_session.session_id != c.session_id:
-            from termrecall.adapters.resume import build_resume_argv, find_resume_adapter
-            match = find_resume_adapter(c.tool)
-            if match is not None:
-                c = type(c)(item_id=c.item_id, tool=c.tool, session_id=chosen_session.session_id,
-                            cwd=c.cwd, summary=chosen_session.summary, first_activity=chosen_session.first_activity,
-                            last_activity=chosen_session.last_activity,
-                            resume_command=" ".join(build_resume_argv(match, chosen_session.session_id)),
-                            source=c.source)
-        if chosen_session is None:
-            continue  # user skipped this one
-        selected.append(c)
-
-    if not selected:
-        print("nothing selected to restore", file=stderr)
-        return EXIT_WARNING
+    selected = [cands[num - 1] for num in chosen]
 
     # Launch: one terminal window with N tabs.
     adapter_name = detect_adapter() or "gnome-terminal"
@@ -479,11 +467,13 @@ def _restore_from_timestamp(args: argparse.Namespace, stdin: TextIO, stdout: Tex
     actions = adapter.plan(tuple(launch_items))
     print(f"\nrestoring {len(launch_items)} session(s)...", file=stdout)
     outcomes = adapter.execute(actions, attempt_id=f"timestamp-{int(time.time())}")
+    failed = False
     for outcome in outcomes:
         kind = outcome.kind.value
         msg = outcome.message
         print(f"  {outcome.item_id}: {kind} ({msg})", file=stdout)
-    return EXIT_OK
+        failed = failed or kind in {"failure", "warning"}
+    return EXIT_WARNING if failed else EXIT_OK
 
 
 def _restore(args: argparse.Namespace, client: ServiceClient, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
@@ -495,11 +485,19 @@ def _restore(args: argparse.Namespace, client: ServiceClient, stdin: TextIO, std
         return _restore_from_timestamp(args, stdin, stdout, stderr)
     listed = _list_response(client, stdout, stderr, display=False)
     if listed is None:
+        if backend == "auto":
+            # The capture server is optional in auto mode.  A stopped daemon,
+            # missing socket, or transient service error must not prevent the
+            # server-less timestamp restore path from working.
+            return _restore_from_timestamp(args, stdin, stdout, stderr)
         return EXIT_FAILURE
     if listed.workspace_id is None:
-        # No captured workspace: fall back to the timestamp backend so restore
-        # still works without the background server (graceful degradation).
-        return _restore_from_timestamp(args, stdin, stdout, stderr)
+        if backend == "auto":
+            # No captured workspace: fall back to timestamp discovery so the
+            # default remains resilient when no crash-time capture exists.
+            return _restore_from_timestamp(args, stdin, stdout, stderr)
+        print("capture backend: no recovery workspace is available", file=stderr)
+        return EXIT_WARNING
     try:
         if args.retry:
             retry_listed = _list_response(

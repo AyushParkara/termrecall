@@ -93,10 +93,10 @@ def _resume_command_for(tool: str, session_id: str | None) -> str:
 def candidates_from_timestamp(home: Path) -> list[RestoreCandidate]:
     """Discover restorable sessions from the tools' own stores, no background.
 
-    Groups all sessions by (tool, cwd) and picks the most-recent per group, so
-    each working directory contributes at most one default candidate (the one
-    you most likely had open).  All other sessions in that folder are still
-    available to the picker, which lists them by recency.
+    Surfaces every session grouped by (tool, cwd), most-recent first, so
+    multiple tabs from the same directory are all selectable.  The user picks
+    the exact historical sessions to restore; no old session is silently
+    discarded and `--all` is guarded by the CLI.
     """
     try:
         sessions = list_sessions(home=lambda: home)

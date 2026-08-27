@@ -4,9 +4,9 @@ TermRecall safely captures supported GNOME Terminal Bash sessions and offers rec
 
 ## Safety and scope
 
-Restoration is reconstruction, not process-memory continuation. TermRecall restores directories and can restart only separately selected and approved commands. It never automatically executes a stored command. Explicit Bash `exit` sessions are excluded; ambiguous GUI/signal/EOF loss remains eligible. Same-boot live or unknown process identities are excluded.
+Restoration is reconstruction, not process-memory continuation. TermRecall can restore captured terminal items through the background server, or discover historical agent sessions directly from tool stores without a server. Agent sessions are resumed through their native resume command when detected; ordinary commands are never automatically replayed without approval. Explicit Bash `exit` sessions are excluded; ambiguous GUI/signal/EOF loss remains eligible.
 
-V1 does not restore scrollback, panes, window geometry/grouping, process memory, SSH sessions, arbitrary environments, other shells/terminals, tmux/Zellij, Windows, or macOS.
+V1 does not restore scrollback, panes, window geometry, process memory, SSH sessions, arbitrary environments, other shells/terminals, tmux/Zellij, Windows, or macOS. GNOME Terminal, XFCE4 Terminal, Konsole, and Kitty can group selected restores into one window; Ghostty opens separate windows because its CLI has no verified multi-tab launch interface.
 
 ## Install for one user
 
@@ -24,7 +24,10 @@ After installation:
 termrecall status
 termrecall snapshot
 termrecall list
+termrecall sessions --tool pi --cwd /path/to/project --limit 50
 termrecall restore
+termrecall restore --backend timestamp
+termrecall restore --backend capture
 termrecall discard WORKSPACE_ID
 termrecall doctor
 termrecall chooser enable
@@ -39,7 +42,7 @@ termrecall uninstall --yes                     # removes app + Bash + autostart;
 termrecall uninstall --yes --purge-state        # also quarantines and deletes recovery state
 ```
 
-The Bash hook is packaged at `termrecall/data/bash/termrecall.bash`; source it only from interactive Bash configuration. The Cinnamon autostart desktop file is packaged at `termrecall/data/xdg/termrecall.desktop` and starts one login coordinator.
+The Bash hook is packaged at `termrecall/data/bash/termrecall.bash`; source it only from interactive Bash configuration. The Cinnamon autostart desktop file is packaged at `termrecall/data/xdg/termrecall.desktop` and starts one login coordinator. The background server is optional: `termrecall restore --backend timestamp` reads historical tool sessions directly and needs no daemon.
 
 ## Development and release checks
 
