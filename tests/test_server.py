@@ -1021,8 +1021,8 @@ async def test_restore_list_derives_and_durably_installs_workspace(server_factor
     response, raw, _ = await dispatch(server, line({"schema_version": 1, "operation": "restore_list"}))
     assert response["response"] == "restore_list"
     assert len(store.written) == 1
-    assert response["items"][0] == {"item_id": SHELL_ID, "shell_id": SHELL_ID, "reason": "same_boot_dead", "level": "partial", "directory": str(tmp_path), "directory_warning": None, "replay_display": None, "replay_eligible": False}
-    assert b"command" not in raw and b"argv" not in raw
+    assert response["items"][0] == {"item_id": SHELL_ID, "shell_id": SHELL_ID, "reason": "same_boot_dead", "level": "partial", "directory": str(tmp_path), "directory_warning": None, "replay_display": None, "replay_eligible": False, "resume_command": "", "resume_summary": "", "resume_session_count": 0}
+    assert b'"command"' not in raw and b'"argv"' not in raw
 
 
 @pytest.mark.asyncio
@@ -1063,7 +1063,7 @@ async def test_restore_retry_list_contains_only_failed_uncompleted_attempt_items
     assert [item["item_id"] for item in response["items"]] == ["item-a"]
     assert b"item-b" not in raw
     assert COMMAND_SENTINEL.encode() not in raw
-    assert b"command" not in raw and b"argv" not in raw
+    assert b'"command"' not in raw and b'"argv"' not in raw
 
 
 @pytest.mark.asyncio
