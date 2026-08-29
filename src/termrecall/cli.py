@@ -1015,6 +1015,13 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
             return EXIT_FAILURE
         return EXIT_WARNING if response.workspace_id is None or response.diagnostics else EXIT_OK
     if args.command == "restore":
+        # Bare `termrecall restore` (no --backend, no --retry) = smart path:
+        # shows recent sessions, accepts plain text, zero flags needed.
+        backend = getattr(args, "backend", "auto")
+        retry = getattr(args, "retry", None)
+        if backend == "auto" and not retry and not getattr(args, "all", False):
+            from termrecall.smart_restore import run_smart_restore
+            return run_smart_restore(stdin, stdout, stderr)
         return _restore(args, client, stdin, stdout, stderr)
     if args.command == "sessions":
         return _sessions(args, stdin, stdout, stderr)
