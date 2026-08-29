@@ -199,7 +199,7 @@ def test_restore_approval_sends_only_ids_never_commands(monkeypatch: pytest.Monk
     client = FakeClient([RestoreListResponse("workspace-a", items(), ()), result])
     monkeypatch.setattr(cli, "_service_client", lambda: client)
     stdin, stdout, stderr = streams("1\ny\n")
-    assert cli.run(["restore"], stdin, stdout, stderr) == 0
+    assert cli.run(["restore", "--backend", "capture"], stdin, stdout, stderr) == 0
     request = client.requests[-1]
     assert request == RestoreExecuteRequest("workspace-a", ("item-a",), ("item-a",))
     assert "python app.py" not in repr(request)
@@ -209,7 +209,7 @@ def test_restore_eof_defaults_to_no_command(monkeypatch: pytest.MonkeyPatch) -> 
     client = FakeClient([RestoreListResponse("workspace-a", items(), ()), RestoreResultResponse("workspace-a", "attempt-a", (), ("item-a",))])
     monkeypatch.setattr(cli, "_service_client", lambda: client)
     stdin, stdout, stderr = streams("1\n")
-    assert cli.run(["restore"], stdin, stdout, stderr) == 1
+    assert cli.run(["restore", "--backend", "capture"], stdin, stdout, stderr) == 1
     assert client.requests[-1] == RestoreExecuteRequest("workspace-a", ("item-a",), ())
 
 
@@ -339,7 +339,7 @@ def test_ctrl_c_is_refused_without_request(monkeypatch: pytest.MonkeyPatch) -> N
     class Interrupt(io.StringIO):
         def readline(self, *args: object) -> str:
             raise KeyboardInterrupt
-    assert cli.run(["restore"], Interrupt(), io.StringIO(), io.StringIO()) == 2
+    assert cli.run(["restore", "--backend", "capture"], Interrupt(), io.StringIO(), io.StringIO()) == 2
     assert len(client.requests) == 1
 
 
@@ -411,3 +411,20 @@ def test_approvals_multi_session_picker_shows_summary(monkeypatch: pytest.Monkey
     assert "build the dashboard" in out
     assert "resuming: codex resume sess-2" in out
     assert approved == (item.item_id,)
+
+
+def test_bare_restore_does_not_construct_service_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bare restore uses the smart timestamp path and needs no server."""
+    called = False
+
+    def fail_client():
+        nonlocal called
+        called = True
+        raise AssertionError("bare restore contacted the background server")
+
+    monkeypatch.setattr(cli, "_service_client", fail_client)
+    monkeypatch.setattr("termrecall.smart_restore.candidates_from_timestamp", lambda home: [])
+    stdin, stdout, stderr = streams()
+    assert cli.run(["restore"], stdin, stdout, stderr) == 1
+    assert called is False
+    assert "No sessions found" in stdout.getvalue()

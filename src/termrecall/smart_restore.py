@@ -1,183 +1,157 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Smart, user-friendly restore that needs zero flags.
-
-The user just runs `termrecall restore`. This module:
-1. Reads session stores (no server needed).
-2. Shows the most recent sessions in a clean list.
-3. Accepts plain-language input: "pi", "api_scraping", "1,2,3", "1 2 3".
-4. Launches terminal tabs for the matched sessions.
-
-No flags to remember, no --backend, no --tool, no --cwd. Just run it.
-"""
+"""Interactive, no-flags session restoration."""
 
 from __future__ import annotations
 
-import os
-import shlex
 from pathlib import Path
 from typing import TextIO
 
 from termrecall.adapters.base import LaunchItem
 from termrecall.adapters.registry import create_adapter, detect_adapter
 from termrecall.backends import candidates_from_timestamp, relative_time
+from termrecall.smart_query import apply_query, paginate, parse_query
 
 
-def _matches_query(cand, query: str) -> bool:
-    """True if a candidate matches a free-form query string.
+PAGE_SIZE = 15
 
-    Matches on: tool name, cwd (any path component), or session id prefix.
-    Case-insensitive substring match.
-    """
-    q = query.strip().lower()
-    if not q:
-        return True
-    if q in cand.tool.lower():
-        return True
-    # Match any path component of the cwd.
-    cwd_lower = cand.cwd.lower()
-    if q in cwd_lower:
-        return True
-    # Match session id prefix.
-    if cand.session_id.lower().startswith(q):
-        return True
-    return False
+
+def _render_page(rows, page: int, stdout: TextIO) -> None:
+    visible, total = paginate(rows, page=page, page_size=PAGE_SIZE)
+    pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+    start = (page - 1) * PAGE_SIZE + 1 if total else 0
+    end = min(page * PAGE_SIZE, total)
+    print(f"\n  Sessions {start}-{end} of {total} | page {page}/{pages}", file=stdout)
+    for offset, candidate in enumerate(visible, 1):
+        number = (page - 1) * PAGE_SIZE + offset
+        folder = Path(candidate.cwd).name if candidate.cwd else "?"
+        print(f"  {number:>3}. {relative_time(candidate.last_activity):8s} {candidate.tool:12s} {folder}", file=stdout)
+        print(f"       {candidate.cwd}", file=stdout)
+        if candidate.summary:
+            print(f"       {candidate.summary[:90]}", file=stdout)
+
+
+def _numbers(value: str, maximum: int) -> list[int] | None:
+    tokens = value.replace(",", " ").split()
+    if not tokens or not all(token.isdigit() for token in tokens):
+        return None
+    numbers = [int(token) for token in tokens]
+    if len(numbers) != len(set(numbers)) or any(number < 1 or number > maximum for number in numbers):
+        return None
+    return numbers
+
+
+def _show_help(stdout: TextIO) -> None:
+    print("\n  Commands:", file=stdout)
+    print("    pi codex claude       filter by tool", file=stdout)
+    print("    api_scraping          filter by folder or subfolder", file=stdout)
+    print("    today / yesterday     filter by date", file=stdout)
+    print("    after YYYY-MM-DD      filter from a date", file=stdout)
+    print("    before YYYY-MM-DD     filter before a date", file=stdout)
+    print("    sort newest|oldest|tool|directory", file=stdout)
+    print("    n / p                 next / previous page", file=stdout)
+    print("    reset                 clear filters", file=stdout)
+    print("    select all            select all current matches", file=stdout)
+    print("    numbers               select exact sessions, e.g. 1,2,5", file=stdout)
+    print("    q                     cancel", file=stdout)
 
 
 def run_smart_restore(stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
-    """Entry point: `termrecall restore` with no flags.
-
-    Shows the 15 most-recent sessions, accepts free-form input, and launches.
-    """
-    home = Path.home()
-    cands = candidates_from_timestamp(home)
-
-    if not cands:
+    """Restore sessions through a forgiving interactive terminal workflow."""
+    candidates = candidates_from_timestamp(Path.home())
+    if not candidates:
         print("No sessions found.", file=stdout)
-        print("Run codex, pi, hermes, or claude at least once — their session", file=stdout)
-        print("files are what termrecall reads.", file=stdout)
+        print("Run an agent once so its session store can be discovered.", file=stdout)
         return 1
 
-    # Show the top 15 most recent (not all 300+).
-    MAX_SHOW = 15
-    shown = cands[:MAX_SHOW]
+    known_tools = {candidate.tool for candidate in candidates}
+    filtered = list(candidates)
+    page = 1
+    _show_help(stdout)
+    selected = None
+    while selected is None:
+        _render_page(filtered, page, stdout)
+        print("\n  filter/select > ", end="", file=stdout)
+        answer = stdin.readline()
+        if not answer or not answer.strip():
+            print("Cancelled.", file=stderr)
+            return 2
+        raw = answer.strip()
+        command = raw.casefold()
+        if command in {"q", "quit", "cancel"}:
+            print("Cancelled.", file=stderr)
+            return 2
+        if command in {"n", "next"}:
+            if page * PAGE_SIZE < len(filtered):
+                page += 1
+            else:
+                print("Already on the last page.", file=stderr)
+            continue
+        if command in {"p", "prev", "previous"}:
+            page = max(1, page - 1)
+            continue
+        if command in {"reset", "clear"}:
+            filtered, page = list(candidates), 1
+            continue
+        if command in {"help", "?"}:
+            _show_help(stdout)
+            continue
+        if command == "select all":
+            selected = list(filtered)
+            continue
+        if command == "all":
+            print("Use 'select all' explicitly; historical sessions are not selected silently.", file=stderr)
+            continue
+        if command.startswith("sort "):
+            sort_name = command.split(None, 1)[1]
+            if sort_name not in {"newest", "oldest", "tool", "directory", "activity"}:
+                print("Sort by newest, oldest, tool, or directory.", file=stderr)
+                continue
+            filtered = apply_query(filtered, parse_query(f"sort {sort_name}", known_tools=known_tools))
+            page = 1
+            continue
+        numbers = _numbers(raw.removeprefix("select ").strip(), len(filtered))
+        if numbers is not None:
+            selected = [filtered[number - 1] for number in numbers]
+            continue
+        query = parse_query(raw, known_tools=known_tools)
+        filtered = apply_query(candidates, query)
+        page = 1
+        if not filtered:
+            print(f"No sessions matched '{raw}'.", file=stderr)
 
-    print(f"\n  Recent sessions ({len(shown)} shown, {len(cands)} total):", file=stdout)
-    print(file=stdout)
-    for idx, c in enumerate(shown, 1):
-        ago = relative_time(c.last_activity)
-        # Short folder name (last path component).
-        folder = Path(c.cwd).name if c.cwd else "?"
-        summary = c.summary[:50] if c.summary else ""
-        print(f"  {idx:>2}. {ago:8s}  {c.tool:7s}  {folder}", file=stdout)
-        if summary:
-            print(f"      {summary}", file=stdout)
-    print(file=stdout)
-    print(f"  Type numbers (1,2,3), a tool name (pi), a folder name (api_scraping),", file=stdout)
-    print(f"  or Enter to cancel.", file=stdout)
-    if len(cands) > MAX_SHOW:
-        print(f"  ({len(cands) - MAX_SHOW} more not shown — type a filter to narrow.)", file=stdout)
-    print(file=stdout)
-    print("  > ", end="", file=stdout)
-
-    answer = stdin.readline()
-    if answer is None or not answer.strip():
-        print("Cancelled.", file=stderr)
-        return 2
-
-    raw = answer.strip()
-
-    # If it's all numbers + commas/spaces → direct selection by number.
-    tokens = [t.strip() for t in raw.replace(",", " ").split()]
-    all_numbers = all(t.isdigit() for t in tokens) if tokens else False
-
-    if all_numbers:
-        nums = [int(t) for t in tokens]
-        if any(n < 1 or n > len(shown) for n in nums):
-            print(f"  Out of range. Pick 1-{len(shown)}.", file=stderr)
-            return 3
-        selected = [shown[n - 1] for n in nums]
-    else:
-        # Free-form filter: match tool/folder/session-id across ALL sessions.
-        selected = [c for c in cands if _matches_query(c, raw)]
-        if not selected:
-            print(f"  No sessions matched '{raw}'.", file=stderr)
-            return 1
-        if len(selected) > MAX_SHOW:
-            # Too many matches — show them and let the user pick.
-            print(f"\n  {len(selected)} sessions matched '{raw}'. Top {MAX_SHOW}:", file=stdout)
-            for idx, c in enumerate(selected[:MAX_SHOW], 1):
-                ago = relative_time(c.last_activity)
-                folder = Path(c.cwd).name if c.cwd else "?"
-                summary = c.summary[:50] if c.summary else ""
-                print(f"  {idx:>2}. {ago:8s}  {c.tool:7s}  {folder}", file=stdout)
-                if summary:
-                    print(f"      {summary}", file=stdout)
-            print(f"\n  Type numbers to pick, or Enter to cancel: ", file=stdout)
-            print("  > ", end="", file=stdout)
-            answer2 = stdin.readline()
-            if answer2 is None or not answer2.strip():
-                print("Cancelled.", file=stderr)
-                return 2
-            tokens2 = [t.strip() for t in answer2.strip().replace(",", " ").split()]
-            if not all(t.isdigit() for t in tokens2):
-                print("  Please type numbers.", file=stderr)
-                return 3
-            nums2 = [int(t) for t in tokens2]
-            if any(n < 1 or n > min(len(selected), MAX_SHOW) for n in nums2):
-                print(f"  Out of range.", file=stderr)
-                return 3
-            selected = [selected[n - 1] for n in nums2]
-
-    if not selected:
-        print("Nothing selected.", file=stderr)
-        return 1
-
-    # Confirm what will be restored.
     print(f"\n  Restoring {len(selected)} session(s):", file=stdout)
-    for c in selected:
-        ago = relative_time(c.last_activity)
-        folder = Path(c.cwd).name if c.cwd else "?"
-        print(f"    {c.tool:7s}  {folder}  ({ago})", file=stdout)
-    print(f"\n  Proceed? [Y/n] ", end="", file=stdout)
-    confirm = stdin.readline()
-    if confirm and confirm.strip().lower() in {"n", "no"}:
+    for candidate in selected:
+        print(f"    {candidate.tool:12s} {Path(candidate.cwd).name:24s} ({relative_time(candidate.last_activity)})", file=stdout)
+    print("\n  Proceed? [Y/n] ", end="", file=stdout)
+    confirmation = stdin.readline()
+    if confirmation and confirmation.strip().casefold() in {"n", "no"}:
         print("Cancelled.", file=stderr)
         return 2
 
-    # Launch terminal tabs.
-    adapter_name = detect_adapter() or "gnome-terminal"
-    adapter = create_adapter(adapter_name)
-    if adapter is None:
-        print(f"No supported terminal found ({adapter_name}).", file=stderr)
+    adapter_name = detect_adapter()
+    if adapter_name is None:
+        print("No supported terminal detected.", file=stderr)
+        return 3
+    try:
+        adapter = create_adapter(adapter_name)
+    except ValueError as exc:
+        print(f"Unable to create terminal adapter: {exc}", file=stderr)
         return 3
 
-    import time as _time
-    launch_items: list[LaunchItem] = []
-    for c in selected:
-        cwd = Path(c.cwd)
-        if not cwd.is_dir():
-            print(f"  Warning: {c.cwd} no longer exists — skipping.", file=stderr)
-            continue
-        launch_items.append(LaunchItem(
-            item_id=c.item_id,
-            cwd=cwd,
-            approved_command=c.resume_command or None,
-        ))
-
+    launch_items = [
+        LaunchItem(candidate.item_id, Path(candidate.cwd), candidate.resume_command or None)
+        for candidate in selected
+        if Path(candidate.cwd).is_dir()
+    ]
     if not launch_items:
-        print("No restorable items (all folders missing).", file=stderr)
+        print("No selected directories still exist.", file=stderr)
         return 1
-
     actions = adapter.plan(tuple(launch_items))
     print(f"\n  Opening {len(launch_items)} tab(s)...", file=stdout)
-    outcomes = adapter.execute(actions, attempt_id=f"smart-{int(_time.time())}")
+    outcomes = adapter.execute(actions, attempt_id="smart-restore")
     failed = False
     for outcome in outcomes:
-        kind = outcome.kind.value
-        msg = outcome.message if outcome.message else ""
-        status_icon = "✓" if kind == "success" else "✗"
-        print(f"    {status_icon} {outcome.item_id}: {msg}", file=stdout)
-        failed = failed or kind in {"failure", "warning"}
-
-    print("\n  Done." if not failed else "\n  Done with some failures.", file=stdout)
+        failed = failed or outcome.kind.value in {"failure", "warning"}
+        print(f"    {'✓' if not failed else '✗'} {outcome.item_id}: {outcome.message}", file=stdout)
+    print("\n  Done with some failures." if failed else "\n  Done.", file=stdout)
     return 1 if failed else 0

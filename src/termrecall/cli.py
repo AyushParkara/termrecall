@@ -1000,6 +1000,11 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         except (OSError, ValueError) as exc:
             print(f"error: {exc}", file=stderr)
             return EXIT_FAILURE
+    # The bare smart restore path must not require a running service or even
+    # construct a service client.  It is explicitly server-less by default.
+    if args.command == "restore" and tuple(argv) == ("restore",):
+        from termrecall.smart_restore import run_smart_restore
+        return run_smart_restore(stdin, stdout, stderr)
     try:
         client = _service_client()
     except (OSError, ValueError) as exc:
@@ -1015,13 +1020,9 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
             return EXIT_FAILURE
         return EXIT_WARNING if response.workspace_id is None or response.diagnostics else EXIT_OK
     if args.command == "restore":
-        # Bare `termrecall restore` (no --backend, no --retry) = smart path:
-        # shows recent sessions, accepts plain text, zero flags needed.
-        backend = getattr(args, "backend", "auto")
-        retry = getattr(args, "retry", None)
-        if backend == "auto" and not retry and not getattr(args, "all", False):
-            from termrecall.smart_restore import run_smart_restore
-            return run_smart_restore(stdin, stdout, stderr)
+        # Only an exactly bare `termrecall restore` uses the smart workflow.
+        # Any explicit option preserves the established capture/timestamp
+        # controls, including --directory-only and --retry.
         return _restore(args, client, stdin, stdout, stderr)
     if args.command == "sessions":
         return _sessions(args, stdin, stdout, stderr)
