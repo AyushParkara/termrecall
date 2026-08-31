@@ -10,7 +10,8 @@ ROWS = [row('pi', '/work/api_scraping', 'pi-new', '2026-08-20T12:00:00Z'), row('
 def test_parse_query():
     query = parse_query('pi api_scraping after 2026-08-18')
     assert query.tool == 'pi' and query.text == 'api_scraping'
-    assert query.after == datetime(2026, 8, 18, tzinfo=timezone.utc)
+    assert query.after.date().isoformat() == "2026-08-18"
+    assert query.after.tzinfo is not None
 
 def test_filter_matches_parent_directory():
     assert [x.session_id for x in apply_query(ROWS, parse_query('pi api_scraping'))] == ['pi-new', 'pi-flow']

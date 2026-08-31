@@ -83,12 +83,12 @@ def test_auto_uses_capture_when_available(tmp_path: Path) -> None:
     assert cands[0].cwd == "/srv/captured"
 
 
-def test_capture_pinned_falls_back_to_timestamp(tmp_path: Path) -> None:
-    # --backend capture but server has no workspace → timestamp, not nothing.
-    _write_codex_rollout(tmp_path, "01a014ef-679a-7e53-9129-decaba38336f", "/srv/app")
+def test_capture_pinned_returns_empty_when_capture_unavailable(tmp_path: Path) -> None:
+    # Explicit capture mode is strict; only auto may fall back.
+    _write_codex_rollout(tmp_path, "01a014ef-679a-7c92-9a3f-1a2b3c4d5e6f", "/srv/app")
     cands, source = resolve_candidates(Backend.CAPTURE, tmp_path, capture_workspace_items=None)
-    assert source == "timestamp"
-    assert len(cands) == 1
+    assert source == "capture"
+    assert cands == []
 
 
 def test_timestamp_pinned_ignores_capture(tmp_path: Path) -> None:
