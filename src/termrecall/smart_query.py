@@ -20,13 +20,16 @@ class SessionQuery:
 
 def _date(value: str) -> datetime | None:
     try:
-        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=datetime.now().astimezone().tzinfo)
     except ValueError:
         return None
 
 
 def parse_query(raw: str, *, now: datetime | None = None, known_tools: set[str] | None = None) -> SessionQuery:
-    now = now or datetime.now(timezone.utc)
+    # Date words are user-facing, so interpret them in the user's local
+    # timezone rather than UTC.  Timestamps from stores remain comparable
+    # because aware datetimes compare across timezones correctly.
+    now = now or datetime.now().astimezone()
     tokens = raw.casefold().split()
     tools = {x.casefold() for x in (known_tools or {"pi", "codex", "claude", "hermes", "opencode"})}
     tool = next((token for token in tokens if token in tools), None)
@@ -45,9 +48,9 @@ def parse_query(raw: str, *, now: datetime | None = None, known_tools: set[str] 
         if token in {"before", "until", "to"} and index + 1 < len(tokens):
             parsed = _date(tokens[index + 1]); before = parsed + timedelta(days=1) if parsed else None; index += 2; continue
         if token == "today":
-            start = datetime.combine(now.date(), time.min, tzinfo=timezone.utc); after, before = start, start + timedelta(days=1)
+            start = datetime.combine(now.date(), time.min, tzinfo=now.tzinfo); after, before = start, start + timedelta(days=1)
         elif token == "yesterday":
-            end = datetime.combine(now.date(), time.min, tzinfo=timezone.utc); after, before = end - timedelta(days=1), end
+            end = datetime.combine(now.date(), time.min, tzinfo=now.tzinfo); after, before = end - timedelta(days=1), end
         elif token not in tools and token not in {"newest", "oldest", "tool", "directory", "activity", "sort"}:
             text.append(token)
         index += 1
@@ -56,7 +59,9 @@ def parse_query(raw: str, *, now: datetime | None = None, known_tools: set[str] 
 
 
 def _activity(row: RestoreCandidate) -> datetime | None:
-    try: return datetime.fromisoformat(row.last_activity.replace("Z", "+00:00"))
+    try:
+        value = datetime.fromisoformat(row.last_activity.replace("Z", "+00:00"))
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
     except (ValueError, TypeError): return None
 
 

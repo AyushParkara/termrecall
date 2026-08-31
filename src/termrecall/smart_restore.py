@@ -40,9 +40,10 @@ def _numbers(value: str, maximum: int) -> list[int] | None:
     return numbers
 
 
-def _show_help(stdout: TextIO) -> None:
+def _show_help(stdout: TextIO, known_tools: set[str] | None = None) -> None:
+    tools = " ".join(sorted(known_tools or {"<tool>"}))
     print("\n  Commands:", file=stdout)
-    print("    pi codex claude       filter by tool", file=stdout)
+    print(f"    {tools:22s} filter by any discovered tool", file=stdout)
     print("    api_scraping          filter by folder or subfolder", file=stdout)
     print("    today / yesterday     filter by date", file=stdout)
     print("    after YYYY-MM-DD      filter from a date", file=stdout)
@@ -66,7 +67,7 @@ def run_smart_restore(stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
     known_tools = {candidate.tool for candidate in candidates}
     filtered = list(candidates)
     page = 1
-    _show_help(stdout)
+    _show_help(stdout, known_tools)
     selected = None
     while selected is None:
         _render_page(filtered, page, stdout)
@@ -93,9 +94,15 @@ def run_smart_restore(stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
             filtered, page = list(candidates), 1
             continue
         if command in {"help", "?"}:
-            _show_help(stdout)
+            _show_help(stdout, known_tools)
             continue
         if command == "select all":
+            if len(filtered) > 50:
+                print(f"  This would select {len(filtered)} historical sessions.", file=stdout)
+                print("  Type 'confirm all' to continue, or anything else to keep selecting manually.", file=stdout)
+                confirmation = stdin.readline().strip().casefold()
+                if confirmation != "confirm all":
+                    continue
             selected = list(filtered)
             continue
         if command == "all":
@@ -151,7 +158,8 @@ def run_smart_restore(stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
     outcomes = adapter.execute(actions, attempt_id="smart-restore")
     failed = False
     for outcome in outcomes:
-        failed = failed or outcome.kind.value in {"failure", "warning"}
-        print(f"    {'✓' if not failed else '✗'} {outcome.item_id}: {outcome.message}", file=stdout)
+        outcome_failed = outcome.kind.value in {"failure", "warning"}
+        failed = failed or outcome_failed
+        print(f"    {'✗' if outcome_failed else '✓'} {outcome.item_id}: {outcome.message}", file=stdout)
     print("\n  Done with some failures." if failed else "\n  Done.", file=stdout)
     return 1 if failed else 0

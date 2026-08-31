@@ -20,13 +20,11 @@ explicit ``--backend capture`` or ``--backend timestamp`` pins one source.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from termrecall.model import CommandDisposition, CommandRecord, RestorationLevel, ShellRecord
-from termrecall.sessions import SessionRecord, list_sessions
+from termrecall.sessions import SessionRecord, find_sessions_for_cwd, list_sessions
 
 from datetime import datetime, timezone
 
@@ -40,8 +38,10 @@ def relative_time(ts: str) -> str:
         return "unknown"
     try:
         t = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
         secs = (datetime.now(timezone.utc) - t).total_seconds()
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return "unknown"
     if secs < 0:
         return "just now"
@@ -145,21 +145,30 @@ def candidates_from_capture(workspace_items) -> list[RestoreCandidate]:
             command = item.shell.command
             tool = ""
             session_id = ""
-            if command is not None and command.executable:
+            if command is not None:
                 from termrecall.classifier import _parse_one_simple_command
-                tool = _parse_one_simple_command(command.executable).executable
+                command_text = command.executable or command.display
+                tool = _parse_one_simple_command(command_text).executable
+            # RecoveryItem itself has no private resume field. Resolve the
+            # matching historical session from this captured shell's tool and
+            # cwd, using the same deterministic rule as recovery.py.
+            matches = [
+                session for session in find_sessions_for_cwd(str(item.directory))
+                if session.tool.casefold() == tool.casefold()
+            ] if tool else []
+            latest = matches[0] if matches else None
             candidates.append(RestoreCandidate(
                 item_id=item.item_id,
                 tool=tool,
-                session_id=session_id,
+                session_id=latest.session_id if latest else session_id,
                 cwd=str(item.directory),
-                summary="",
-                first_activity="",
-                last_activity="",
-                resume_command=getattr(item, "_resume_command", "") or "",
+                summary=latest.summary if latest else "",
+                first_activity=latest.first_activity if latest else "",
+                last_activity=latest.last_activity if latest else "",
+                resume_command=_resume_command_for(tool, latest.session_id) if latest else "",
                 source="capture",
             ))
-        except Exception:
+        except (AttributeError, OSError, ValueError):
             continue
     return candidates
 
@@ -182,9 +191,7 @@ def resolve_candidates(
             captured = candidates_from_capture(capture_workspace_items)
             if captured:
                 return captured, "capture"
-        # Even when pinned to capture, fall back to timestamp rather than
-        # returning nothing — explicit-but-resilient, not brittle.
-        return candidates_from_timestamp(home), "timestamp"
+        return [], "capture"
     # auto: capture first, timestamp on failure/empty.
     if capture_workspace_items is not None:
         captured = candidates_from_capture(capture_workspace_items)

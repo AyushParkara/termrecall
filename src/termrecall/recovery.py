@@ -296,21 +296,15 @@ def build_attempt(
                     executable_name = None
             resume_adapter = find_resume_adapter(executable_name) if executable_name else None
             if resume_adapter is not None:
-                # Resolve the exact session id for deterministic resume: prefer
-                # a live env var (e.g. CODEX_SESSION_ID for the current process),
-                # then fall back to the most-recent session the tool recorded in
-                # this cwd (handles the multi-session case deterministically).
                 session_id: str | None = None
-                # Resolve the exact session id: prefer a live env var, then the
-                # most-recent session recorded for this cwd.  Fail closed
-                # (None) on the expected store-read errors so restore still
-                # proceeds via the cwd-only resume fallback.
+                # The server/recovery process is not the agent process, so
+                # never use its ambient session environment. Resolve only from
+                # the captured shell's cwd and matching tool store.
                 try:
-                    from termrecall.sessions import find_active_session_id, find_sessions_for_cwd
-                    session_id = find_active_session_id(resume_adapter.executable)
-                    if session_id is None:
-                        matches = find_sessions_for_cwd(str(Path(stored.shell.cwd)))
-                        session_id = matches[0].session_id if matches else None
+                    from termrecall.sessions import find_sessions_for_cwd
+                    matches = find_sessions_for_cwd(str(Path(stored.shell.cwd)))
+                    matches = [session for session in matches if session.tool == resume_adapter.executable]
+                    session_id = matches[0].session_id if matches else None
                 except (OSError, ValueError, KeyError):
                     session_id = None
                 resume_argv = build_resume_argv(resume_adapter, session_id)

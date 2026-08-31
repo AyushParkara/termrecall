@@ -18,7 +18,7 @@ from typing import Any
 from termrecall.adapters.base import TerminalAdapter
 from termrecall.adapters.resume import build_resume_argv, find_resume_adapter
 from termrecall.classifier import _parse_one_simple_command
-from termrecall.sessions import find_active_session_id, find_sessions_for_cwd
+from termrecall.sessions import find_sessions_for_cwd
 from termrecall.model import MAX_OUTCOME_MESSAGE_CHARS, Outcome, OutcomeKind, RestorationLevel
 from termrecall.paths import read_boot_id
 from termrecall.processes import ProcessProbe, identity_status
@@ -758,9 +758,14 @@ class TermRecallServer:
         resume_command = ""
         resume_summary = ""
         resume_session_count = 0
-        if command is not None and command.active and command.executable:
+        # Use the stored executable text when available.  For commands that
+        # were correctly classified UNSAFE, executable is intentionally None,
+        # but display still contains the bounded original text; a recognized
+        # agent launch can still be resumed safely through its native command.
+        if command is not None and command.active:
             try:
-                parsed = _parse_one_simple_command(command.executable)
+                command_text = command.executable or command.display
+                parsed = _parse_one_simple_command(command_text)
                 executable = parsed.executable
             except ValueError:
                 executable = ""
@@ -768,10 +773,9 @@ class TermRecallServer:
             if match is not None:
                 cwd = str(item.directory) if item.directory else str(item.shell.cwd)
                 try:
-                    session_id = find_active_session_id(executable)
                     matches = find_sessions_for_cwd(cwd)
-                    if session_id is None and matches:
-                        session_id = matches[0].session_id
+                    matches = [session for session in matches if session.tool == executable]
+                    session_id = matches[0].session_id if matches else None
                     if matches:
                         resume_summary = matches[0].summary
                         resume_session_count = len(matches)
