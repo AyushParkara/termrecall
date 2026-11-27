@@ -480,3 +480,38 @@ def test_execute_uninstall_quarantine_preserves_external_sentinel(tmp_path: Path
     # the external sentinel is untouched and the live state root is gone
     assert sentinel.read_bytes() == b"operator-owned"
     assert not paths.state_root.exists()
+
+
+# ---------------------------------------------------------------------------
+# root probe: group-writable refusals are explained, never relaxed
+# ---------------------------------------------------------------------------
+
+
+def _probe_copy(tmp_path: Path, *, probe_mode: int) -> Path:
+    import shutil
+    root = Path(__file__).parents[2]
+    copy = tmp_path / "probecopy"
+    copy.mkdir(mode=0o700)
+    shutil.copyfile(root / "installer_probe.py", copy / "installer_probe.py")
+    (copy / "installer_probe.py").chmod(probe_mode)
+    (copy / "src").mkdir(mode=0o700)
+    return copy
+
+
+def test_root_probe_refuses_group_writable_with_staging_hint(tmp_path: Path) -> None:
+    import subprocess, sys
+    copy = _probe_copy(tmp_path, probe_mode=0o664)
+    result = subprocess.run([sys.executable, "-B", str(copy / "installer_probe.py")], capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "writable by group or others" in result.stderr
+    assert "docs/INSTALL.md" in result.stderr
+    assert (copy / "installer_probe.py").stat().st_mode & 0o777 == 0o664
+
+
+def test_root_probe_still_refuses_world_writable_source_dir(tmp_path: Path) -> None:
+    import subprocess, sys
+    copy = _probe_copy(tmp_path, probe_mode=0o644)
+    (copy / "src").chmod(0o777)
+    result = subprocess.run([sys.executable, "-B", str(copy / "installer_probe.py")], capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "world writable" in result.stderr

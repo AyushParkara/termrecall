@@ -126,14 +126,14 @@ _RESERVED_FLAG_LITERALS = frozenset({
 # probe: more-specific conventions should come first.
 _CONTRACTS: tuple[ResumeContract, ...] = (
     # ``<exe> --continue`` — the most widely supported "resume last session"
-    # form (pi, hermes, opencode).  Preferred because it is a flag, not a
+    # form (Pi and OpenCode). Preferred because it is a flag, not a
     # subcommand, and tools that expose it resume the most-recent session for
     # the current cwd without an interactive picker.
     ResumeContract(
         name="continue-flag",
         help_signature=("--continue",),
         resume_argv=("{exe}", "--continue"),
-        # pi/hermes/opencode expose ``--session``/``-s`` for a specific id.
+        # Pi and OpenCode expose ``--session`` for a specific ID.
         with_session_id=("{exe}", "--session", "{session_id}"),
     ),
     # ``<exe> resume [--last|<id>]`` — codex and any tool with a resume
@@ -159,6 +159,32 @@ _CONTRACTS: tuple[ResumeContract, ...] = (
 # uses a non-obvious form, pin it to one contract by name.  Empty by default;
 # the probe resolves everything else.
 _EXECUTABLE_OVERRIDES: Mapping[str, str] = {}
+
+_HERMES_CONTRACT = ResumeContract(
+    name="hermes-resume",
+    help_signature=("--resume",),
+    resume_argv=("{exe}", "--continue"),
+    with_session_id=("{exe}", "--resume", "{session_id}"),
+)
+
+# Claude Code: ``claude --resume <uuid>`` (verified against claude 2.1.x
+# ``--help``) reopens a saved conversation; it only finds the conversation when
+# launched from the directory the session was recorded in.
+_CLAUDE_CONTRACT = ResumeContract(
+    name="claude-resume",
+    help_signature=("--resume",),
+    resume_argv=("{exe}", "--continue"),
+    with_session_id=("{exe}", "--resume", "{session_id}"),
+)
+
+_KNOWN_NATIVE_RESUME = {
+    "codex": (_CONTRACTS[1], ("resume",)),
+    "pi": (_CONTRACTS[0], ("--session",)),
+    "opencode": (_CONTRACTS[0], ("--session",)),
+    "hermes": (_HERMES_CONTRACT, ("--resume",)),
+    "claude": (_CLAUDE_CONTRACT, ("--resume",)),
+}
+NATIVE_HISTORY_TOOLS = frozenset(_KNOWN_NATIVE_RESUME)
 
 
 # Executables that must never get a resume probe (shells, editors, coreutils).
@@ -211,12 +237,14 @@ def _probe_help_output(executable: str, resolver: ExecutableResolver) -> str:
     cached = _PROBE_CACHE.get(cache_key)
     if cached is not None:
         return cached
+    # Hermes v0.23.4 can need nearly four seconds to build its CLI help.
+    timeout = 8.0 if executable == "hermes" else 3.0
     try:
         completed = subprocess.run(
             (path, "--help"),
             capture_output=True,
             text=True,
-            timeout=3.0,
+            timeout=timeout,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -307,6 +335,12 @@ def find_resume_adapter(
     if probe:
         help_text = _probe_help_output(executable, resolver)
         if help_text:
+            known = _KNOWN_NATIVE_RESUME.get(executable)
+            if known is not None:
+                contract, required = known
+                if _help_mentions(help_text, required) and resolver(executable) is not None:
+                    return ResumeMatch(executable, contract, "probe")
+                return None
             for contract in _CONTRACTS:
                 if _help_mentions(help_text, contract.help_signature):
                     # Confirm the executable actually resolves so we don't

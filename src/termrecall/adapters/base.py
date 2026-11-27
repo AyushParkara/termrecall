@@ -31,6 +31,7 @@ class LaunchItem:
     item_id: str
     cwd: Path
     approved_command: str | None
+    native_argv: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)

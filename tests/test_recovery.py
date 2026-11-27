@@ -236,3 +236,47 @@ def test_build_attempt_downgrades_missing_executable(tmp_path: Path) -> None:
     _, actions = build_attempt(record, ("item",), {"item"}, adapter, lambda _: None)
     assert adapter.items[0].approved_command is None
     assert "executable unavailable" in actions[0].warnings
+
+
+@pytest.mark.parametrize("command", [
+    CommandRecord(1, 'tail -f "server log"', 'tail -f "server log"', CommandDisposition.REPLAYABLE, True),
+    CommandRecord(1, "sleep 20", "sleep 10", CommandDisposition.REPLAYABLE, True),
+])
+def test_unreviewable_ordinary_command_falls_back_to_directory(tmp_path, command):
+    from termrecall.recovery import record_from_workspace, workspace_from_record
+
+    snap = snapshot(shell(cwd=str(tmp_path), command=command), shell(shell_id="idle", cwd=str(tmp_path)))
+    workspace = reconcile(snap, BOOT_B, lambda _: None, tmp_path)
+    record = record_from_workspace(workspace, snap)
+    for view in (workspace, workspace_from_record(record, tmp_path)):
+        assert all(not item.replay_eligible for item in view.items)
+    adapter = RecordingAdapter()
+    build_attempt(record, ("shell-a", "idle"), {"shell-a"}, adapter, lambda name: name, home=tmp_path)
+    assert [item.approved_command for item in adapter.items] == [None, None]
+
+
+def test_manual_choice_uses_native_launch_guard_on_gnome(tmp_path, monkeypatch):
+    from termrecall.adapters.gnome import GnomeTerminalAdapter
+    from termrecall.backends import RestoreCandidate
+
+    token = "a" * 32
+    agent = shell(cwd=str(tmp_path), command=CommandRecord(1, "codex", "codex", CommandDisposition.REPLAYABLE, True))
+    record = RecoveryRecord(1, "workspace", 7, 13.5, (RecoveryItemRecord("tab", agent, "previous_boot"),), (), ())
+    row = RestoreCandidate("key", "codex", "older", str(tmp_path), "", "", "", "codex resume older", "timestamp")
+    monkeypatch.setattr("termrecall.recovery.resume_options", lambda *args: {token: row})
+    adapter = GnomeTerminalAdapter(lambda name: name)
+    _, actions = build_attempt(record, ("tab",), {"tab"}, adapter, lambda name: name,
+                               home=tmp_path, resume_choices=(("tab", token),))
+    assert actions[0].argv[-4:] == (str(tmp_path), "codex", "resume", "older")
+
+
+def test_bound_gnome_session_cannot_be_lost_in_directory_only_adapter(tmp_path, monkeypatch):
+    from termrecall.model import PiBinding
+
+    agent = replace(shell(cwd=str(tmp_path), command=CommandRecord(1, "pi", "pi", CommandDisposition.REPLAYABLE, True)),
+                    pi_binding=PiBinding("older", "/synthetic/older.jsonl"))
+    record = RecoveryRecord(1, "workspace", 7, 13.5, (RecoveryItemRecord("tab", agent, "previous_boot"),), (), ())
+    adapter = RecordingAdapter()
+    monkeypatch.setattr("termrecall.recovery.resolve_bound_pi", lambda *args: ("pi", "--session", "/synthetic/older.jsonl"))
+    _, actions = build_attempt(record, ("tab",), {"tab"}, adapter, lambda name: name, home=tmp_path)
+    assert actions[0].level is RestorationLevel.UNAVAILABLE and not actions[0].argv

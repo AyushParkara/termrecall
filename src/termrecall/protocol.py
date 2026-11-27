@@ -17,7 +17,10 @@ from termrecall.model import (
     CommandRecord,
     OutcomeKind,
     ProcessIdentity,
+    PiBinding,
+    ResumeChoices,
     RestorationLevel,
+    validate_resume_choices,
 )
 
 SCHEMA_VERSION = 1
@@ -32,9 +35,14 @@ MAX_OUTCOME_MESSAGE_CHARS = 160
 MAX_DIAGNOSTIC_CHARS = 160
 MAX_ITEMS = 256
 MAX_JSON_NESTING = 16
+# Tool and directory are shared across each page so worst-case UTF-8 rows fit
+# within MAX_RESPONSE_BYTES.
+RESTORE_OPTIONS_PAGE_SIZE = 12
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _CAPABILITY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+_RESUME_TOKEN_RE = re.compile(r"[0-9a-f]{32}")
+_NATIVE_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 _MAX_INTEGER = 2**63 - 1
 
 
@@ -48,6 +56,7 @@ class EventType(StrEnum):
 
 class Operation(StrEnum):
     REGISTER = "register"
+    PI_SESSION = "pi_session"
     COMMAND_STARTED = "command_started"
     COMMAND_FINISHED = "command_finished"
     PROMPT_READY = "prompt_ready"
@@ -56,6 +65,7 @@ class Operation(StrEnum):
     STATUS = "status"
     SNAPSHOT = "snapshot"
     RESTORE_LIST = "restore_list"
+    RESTORE_OPTIONS = "restore_options"
     RESTORE_EXECUTE = "restore_execute"
     RESTORE_RETRY = "restore_retry"
     DISCARD = "discard"
@@ -69,6 +79,7 @@ class ErrorCode(StrEnum):
     WORKSPACE_MISMATCH = "workspace_mismatch"
     UNKNOWN_ITEM = "unknown_item"
     ATTEMPT_MISMATCH = "attempt_mismatch"
+    CONFIRM_UNCERTAIN = "confirm_uncertain"
     ADAPTER_UNAVAILABLE = "adapter_unavailable"
     PERSISTENCE_FAILED = "persistence_failed"
     SERVICE_UNAVAILABLE = "service_unavailable"
@@ -85,6 +96,16 @@ _SAFE_EXTERNAL_TEXT_CATALOG = frozenset({
     "explicit_exit",
     "still_alive",
     "restored",
+    "tab opened",
+    "directory opened",
+    "launch status uncertain",
+    "terminal launch failed",
+    "directory unavailable",
+    "terminal executable unavailable",
+    "command executable unavailable",
+    "could not identify the target window",
+    "tab opened in a separate window",
+    "selected conversation unavailable",
     "details unavailable",
 })
 _SAFE_REPLAY_DISPLAY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ./_+-]*$")
@@ -157,6 +178,7 @@ ERROR_MESSAGES: Mapping[ErrorCode, str] = {
     ErrorCode.WORKSPACE_MISMATCH: "recovery workspace rejected",
     ErrorCode.UNKNOWN_ITEM: "recovery item rejected",
     ErrorCode.ATTEMPT_MISMATCH: "recovery attempt rejected",
+    ErrorCode.CONFIRM_UNCERTAIN: "retry requires confirmation for an uncertain launch",
     ErrorCode.ADAPTER_UNAVAILABLE: "terminal adapter unavailable",
     ErrorCode.PERSISTENCE_FAILED: "recovery state was not saved",
     ErrorCode.SERVICE_UNAVAILABLE: "service unavailable",
@@ -197,6 +219,13 @@ class EventRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class PiSessionRequest:
+    shell_id: str
+    command_sequence: int
+    binding: PiBinding | None
+
+
+@dataclass(frozen=True, slots=True)
 class StatusRequest:
     pass
 
@@ -210,6 +239,16 @@ class SnapshotRequest:
 class RestoreListRequest:
     workspace_id: str | None = None
     attempt_id: str | None = None
+    offset: int = 0
+    roster_token: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreOptionsRequest:
+    workspace_id: str
+    item_id: str
+    offset: int = 0
+    attempt_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +256,7 @@ class RestoreExecuteRequest:
     workspace_id: str
     selected_item_ids: Sequence[str]
     approved_item_ids: Sequence[str]
+    resume_choices: ResumeChoices = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +264,8 @@ class RestoreRetryRequest:
     workspace_id: str
     attempt_id: str
     approved_item_ids: Sequence[str]
+    resume_choices: ResumeChoices = ()
+    confirm_uncertain: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,8 +275,8 @@ class DiscardRequest:
 
 
 ServiceRequest: TypeAlias = (
-    RegisterRequest | EventRequest | StatusRequest | SnapshotRequest | RestoreListRequest
-    | RestoreExecuteRequest | RestoreRetryRequest | DiscardRequest
+    RegisterRequest | EventRequest | PiSessionRequest | StatusRequest | SnapshotRequest | RestoreListRequest
+    | RestoreOptionsRequest | RestoreExecuteRequest | RestoreRetryRequest | DiscardRequest
 )
 
 
@@ -280,6 +322,11 @@ class RecoveryItemView:
     resume_command: str = ""
     resume_summary: str = ""
     resume_session_count: int = 0
+    bound_session_id: str = ""
+    agent_tool: str = ""
+    retry_resume_key: str = ""
+    launch_uncertain: bool = False
+    uncertain_attempt_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,6 +347,38 @@ class RestoreListResponse:
     workspace_id: str | None
     items: Sequence[RecoveryItemView]
     diagnostics: Sequence[str]
+    next_offset: int | None = None
+    roster_token: str | None = None
+    captured_at: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreOptionView:
+    token: str
+    session_id: str
+    summary: str
+    last_activity: str
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreOptionsResponse:
+    tool: str
+    directory: str
+    options: Sequence[RestoreOptionView]
+    next_offset: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreResultSummary:
+    success: int
+    warning: int
+    skip: int
+    failure: int
+    uncertain: int
+    remaining: int
+
+
+_RESTORE_SUMMARY_KEYS = {kind.value for kind in OutcomeKind} | {"remaining"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +387,7 @@ class RestoreResultResponse:
     attempt_id: str
     outcomes: Sequence[OutcomeView]
     remaining_item_ids: Sequence[str]
+    summary: RestoreResultSummary | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,7 +403,7 @@ class ErrorResponse:
 
 ServiceResponse: TypeAlias = (
     RegisterResponse | EventResponse | StatusResponse | SnapshotResponse | RestoreListResponse
-    | RestoreResultResponse | DiscardResponse | ErrorResponse
+    | RestoreOptionsResponse | RestoreResultResponse | DiscardResponse | ErrorResponse
 )
 
 
@@ -535,6 +615,19 @@ def _register(payload: dict[str, object]) -> ServiceRequest:
     return RegisterRequest(_id(payload["shell_id"], "shell_id", shell=True), _identity(payload["identity"]), adapter, _absolute(payload["cwd"], "cwd"), _integer(payload["sequence"], "sequence", 0, 0))
 
 
+def _pi_session(payload: dict[str, object]) -> ServiceRequest:
+    _exact(payload, {"schema_version", "operation", "shell_id", "command_sequence", "binding"}, "Pi session")
+    raw = payload["binding"]
+    binding = None
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ValueError("invalid Pi binding")
+        _exact(raw, {"session_id", "session_file"}, "Pi binding")
+        binding = PiBinding(_string(raw["session_id"], "session_id", MAX_ID_CHARS), _absolute(raw["session_file"], "session_file"))
+    return PiSessionRequest(_id(payload["shell_id"], "shell_id", shell=True),
+                            _integer(payload["command_sequence"], "command_sequence", 1), binding)
+
+
 def _event(payload: dict[str, object], operation: Operation) -> ServiceRequest:
     common = {"schema_version", "operation", "shell_id", "capability", "identity", "sequence"}
     extra = {Operation.COMMAND_STARTED: {"command_sequence", "command"}, Operation.COMMAND_FINISHED: {"command_sequence", "exit_status"}, Operation.PROMPT_READY: {"cwd"}, Operation.CWD_CHANGED: {"cwd"}, Operation.EXPLICIT_EXIT: set()}[operation]
@@ -551,24 +644,58 @@ def _restore_list(payload: dict[str, object]) -> ServiceRequest:
     base = {"schema_version", "operation"}
     if set(payload) == base:
         return RestoreListRequest()
-    _exact(payload, base | {"workspace_id", "attempt_id"}, "restore list request")
+    attempt = _id(payload.pop("attempt_id"), "attempt_id") if "attempt_id" in payload else None
+    paging = "offset" in payload or "roster_token" in payload
+    _exact(payload, base | {"workspace_id"} | ({"offset", "roster_token"} if paging else set()), "restore list request")
+    if not paging and attempt is None:
+        raise ValueError("restore list workspace requires an attempt or page")
     return RestoreListRequest(
         _id(payload["workspace_id"], "workspace_id"),
-        _id(payload["attempt_id"], "attempt_id"),
+        attempt,
+        _integer(payload["offset"], "offset", 1, MAX_ITEMS - 1) if paging else 0,
+        _opaque_token(payload["roster_token"], "roster_token") if paging else None,
+    )
+
+
+def _restore_options(payload: dict[str, object]) -> ServiceRequest:
+    offset = _integer(payload.pop("offset", 0), "offset")
+    attempt = _id(payload.pop("attempt_id"), "attempt_id") if "attempt_id" in payload else None
+    _exact(payload, {"schema_version", "operation", "workspace_id", "item_id"}, "restore options request")
+    if attempt is not None and offset:
+        raise ValueError("retry option does not support paging")
+    return RestoreOptionsRequest(
+        _id(payload["workspace_id"], "workspace_id"), _id(payload["item_id"], "item_id"), offset, attempt,
     )
 
 
 def _execute(payload: dict[str, object]) -> ServiceRequest:
+    choices = _pop_resume_choices(payload)
     _exact(payload, {"schema_version", "operation", "workspace_id", "selected_item_ids", "approved_item_ids"}, "restore execute request")
     selected = _id_list(payload["selected_item_ids"], "selected_item_ids", nonempty=True)
     approved = _id_list(payload["approved_item_ids"], "approved_item_ids")
     if not set(approved) <= set(selected): raise ValueError("approved IDs must be selected")
-    return RestoreExecuteRequest(_id(payload["workspace_id"], "workspace_id"), selected, approved)
+    return RestoreExecuteRequest(
+        _id(payload["workspace_id"], "workspace_id"), selected, approved,
+        validate_resume_choices(choices, approved),
+    )
 
 
 def _retry(payload: dict[str, object]) -> ServiceRequest:
+    choices = _pop_resume_choices(payload)
+    confirmation = _boolean(payload.pop("confirm_uncertain", False), "confirm_uncertain")
     _exact(payload, {"schema_version", "operation", "workspace_id", "attempt_id", "approved_item_ids"}, "restore retry request")
-    return RestoreRetryRequest(_id(payload["workspace_id"], "workspace_id"), _id(payload["attempt_id"], "attempt_id"), _id_list(payload["approved_item_ids"], "approved_item_ids"))
+    approved = _id_list(payload["approved_item_ids"], "approved_item_ids")
+    return RestoreRetryRequest(
+        _id(payload["workspace_id"], "workspace_id"), _id(payload["attempt_id"], "attempt_id"),
+        approved, validate_resume_choices(choices, approved), confirmation,
+    )
+
+
+def _pop_resume_choices(payload: dict[str, object]) -> dict[str, object]:
+    choices = payload.pop("resume_choices", {})
+    if not isinstance(choices, dict):
+        raise ValueError("resume choices must be an object")
+    return choices
 
 
 def _discard(payload: dict[str, object]) -> ServiceRequest:
@@ -579,6 +706,7 @@ def _discard(payload: dict[str, object]) -> ServiceRequest:
 
 REQUEST_DECODERS: dict[Operation, Callable[[dict[str, object]], ServiceRequest]] = {
     Operation.REGISTER: _register,
+    Operation.PI_SESSION: _pi_session,
     Operation.COMMAND_STARTED: lambda p: _event(p, Operation.COMMAND_STARTED),
     Operation.COMMAND_FINISHED: lambda p: _event(p, Operation.COMMAND_FINISHED),
     Operation.PROMPT_READY: lambda p: _event(p, Operation.PROMPT_READY),
@@ -587,6 +715,7 @@ REQUEST_DECODERS: dict[Operation, Callable[[dict[str, object]], ServiceRequest]]
     Operation.STATUS: lambda p: _control(p, StatusRequest),
     Operation.SNAPSHOT: lambda p: _control(p, SnapshotRequest),
     Operation.RESTORE_LIST: _restore_list,
+    Operation.RESTORE_OPTIONS: _restore_options,
     Operation.RESTORE_EXECUTE: _execute, Operation.RESTORE_RETRY: _retry, Operation.DISCARD: _discard,
 }
 
@@ -601,6 +730,10 @@ def decode_request(raw: bytes) -> ServiceRequest:
 def _request_to_dict(request: ServiceRequest) -> dict[str, object]:
     base: dict[str, object] = {"schema_version": 1}
     if isinstance(request, RegisterRequest): base.update(operation="register", shell_id=request.shell_id, identity=_identity_dict(request.identity), adapter=request.adapter, cwd=request.cwd, sequence=request.sequence)
+    elif isinstance(request, PiSessionRequest):
+        binding = request.binding
+        base.update(operation="pi_session", shell_id=request.shell_id, command_sequence=request.command_sequence,
+                    binding=None if binding is None else {"session_id": binding.session_id, "session_file": binding.session_file})
     elif isinstance(request, EventRequest):
         base.update(operation=request.operation.value, shell_id=request.shell_id, capability=request.capability, identity=_identity_dict(request.identity), sequence=request.sequence)
         if request.operation in (Operation.PROMPT_READY, Operation.CWD_CHANGED): base["cwd"] = request.cwd
@@ -610,13 +743,18 @@ def _request_to_dict(request: ServiceRequest) -> dict[str, object]:
     elif isinstance(request, SnapshotRequest): base["operation"] = "snapshot"
     elif isinstance(request, RestoreListRequest):
         base["operation"] = "restore_list"
-        if (request.workspace_id is None) != (request.attempt_id is None):
-            raise ValueError("workspace_id and attempt_id must be provided together")
         if request.workspace_id is not None:
-            base.update(
-                workspace_id=_id(request.workspace_id, "workspace_id"),
-                attempt_id=_id(request.attempt_id, "attempt_id"),
-            )
+            base["workspace_id"] = request.workspace_id
+        if request.attempt_id is not None:
+            base["attempt_id"] = request.attempt_id
+        if request.offset or request.roster_token is not None:
+            base.update(offset=request.offset, roster_token=request.roster_token)
+    elif isinstance(request, RestoreOptionsRequest):
+        base.update(operation="restore_options", workspace_id=request.workspace_id, item_id=request.item_id)
+        if request.offset:
+            base["offset"] = request.offset
+        if request.attempt_id is not None:
+            base["attempt_id"] = request.attempt_id
     elif isinstance(request, RestoreExecuteRequest): base.update(operation="restore_execute", workspace_id=request.workspace_id, selected_item_ids=list(_id_list(request.selected_item_ids, "selected_item_ids", nonempty=True)), approved_item_ids=list(_id_list(request.approved_item_ids, "approved_item_ids")))
     elif isinstance(request, RestoreRetryRequest): base.update(operation="restore_retry", workspace_id=request.workspace_id, attempt_id=request.attempt_id, approved_item_ids=list(_id_list(request.approved_item_ids, "approved_item_ids")))
     elif isinstance(request, DiscardRequest): base.update(operation="discard", workspace_id=request.workspace_id, confirm=request.confirm)
@@ -625,16 +763,44 @@ def _request_to_dict(request: ServiceRequest) -> dict[str, object]:
 
 
 def encode_request(request: ServiceRequest) -> bytes:
-    raw = _encode_json_line(_request_to_dict(request), MAX_MESSAGE_BYTES, "request")
+    payload = _request_to_dict(request)
+    if isinstance(request, (RestoreExecuteRequest, RestoreRetryRequest)) and request.resume_choices:
+        payload["resume_choices"] = dict(request.resume_choices)
+    if isinstance(request, RestoreRetryRequest) and request.confirm_uncertain:
+        payload["confirm_uncertain"] = request.confirm_uncertain
+    raw = _encode_json_line(payload, MAX_MESSAGE_BYTES, "request")
     decode_request(raw)
     return raw
 
 
 def _item(value: object) -> RecoveryItemView:
     if not isinstance(value, dict): raise ValueError("item must be object")
-    keys = {"item_id", "shell_id", "reason", "level", "directory", "directory_warning", "replay_display", "replay_eligible", "resume_command", "resume_summary", "resume_session_count"}; _exact(value, keys, "item")
+    keys = {"item_id", "shell_id", "reason", "level", "directory", "directory_warning", "replay_display", "replay_eligible", "resume_command", "resume_summary", "resume_session_count"}
+    keys.update(set(value) & {
+        "agent_tool", "bound_session_id", "retry_resume_key", "launch_uncertain", "uncertain_attempt_id",
+    })
+    _exact(value, keys, "item")
     warning = value["directory_warning"]; display = value["replay_display"]
-    return RecoveryItemView(_id(value["item_id"], "item_id"), _id(value["shell_id"], "shell_id", shell=True), _safe_external_text_from_wire(value["reason"], "reason"), _enum(value["level"], RestorationLevel, "level"), _absolute(value["directory"], "directory"), None if warning is None else _safe_external_text_from_wire(warning, "directory_warning"), None if display is None else DecodedReplayDisplay._from_wire(_string(display, "replay_display", MAX_COMMAND_CHARS)), _boolean(value["replay_eligible"], "replay_eligible"), _string(value.get("resume_command", ""), "resume_command", MAX_COMMAND_CHARS), _string(value.get("resume_summary", ""), "resume_summary", MAX_COMMAND_CHARS), _integer(value.get("resume_session_count", 0), "resume_session_count", 0))
+    return RecoveryItemView(
+        _id(value["item_id"], "item_id"),
+        _id(value["shell_id"], "shell_id", shell=True),
+        _safe_external_text_from_wire(value["reason"], "reason"),
+        _enum(value["level"], RestorationLevel, "level"),
+        _absolute(value["directory"], "directory"),
+        None if warning is None else _safe_external_text_from_wire(warning, "directory_warning"),
+        None if display is None else DecodedReplayDisplay._from_wire(
+            _string(display, "replay_display", MAX_COMMAND_CHARS)
+        ),
+        _boolean(value["replay_eligible"], "replay_eligible"),
+        _string(value.get("resume_command", ""), "resume_command", MAX_COMMAND_CHARS),
+        _string(value.get("resume_summary", ""), "resume_summary", MAX_COMMAND_CHARS),
+        _integer(value.get("resume_session_count", 0), "resume_session_count", 0),
+        _string(value.get("bound_session_id", ""), "bound_session_id", MAX_ID_CHARS),
+        _string(value.get("agent_tool", ""), "agent_tool", MAX_ID_CHARS),
+        _string(value.get("retry_resume_key", ""), "retry_resume_key", 32),
+        _boolean(value.get("launch_uncertain", False), "launch_uncertain"),
+        _id(value["uncertain_attempt_id"], "uncertain_attempt_id") if "uncertain_attempt_id" in value else None,
+    )
 
 
 def _outcome(value: object) -> OutcomeView:
@@ -651,6 +817,32 @@ def _object_list(value: object, name: str, reader: Callable[[object], Any]) -> t
     return result
 
 
+def _opaque_token(value: object, name: str) -> str:
+    token = _string(value, name, 32, empty=False)
+    if not _RESUME_TOKEN_RE.fullmatch(token):
+        raise ValueError(f"invalid {name}")
+    return token
+
+
+def _option(value: object) -> RestoreOptionView:
+    if not isinstance(value, dict):
+        raise ValueError("restore option must be an object")
+    _exact(value, {"token", "session_id", "summary", "last_activity"}, "restore option")
+    token = _opaque_token(value["token"], "restore option token")
+    session_id = _string(value["session_id"], "session_id", MAX_ID_CHARS, empty=False)
+    if not _NATIVE_SESSION_ID_RE.fullmatch(session_id):
+        raise ValueError("invalid native session ID")
+    last_activity = _string(value["last_activity"], "last_activity", 40)
+    if not last_activity.isascii():
+        raise ValueError("invalid last activity")
+    return RestoreOptionView(
+        token,
+        session_id,
+        _string(value["summary"], "summary", MAX_DIAGNOSTIC_CHARS),
+        last_activity,
+    )
+
+
 def _decode_response_payload(p: dict[str, object]) -> ServiceResponse:
     _schema(p); ok = _boolean(p.get("ok"), "ok"); response = _string(p.get("response"), "response", MAX_ID_CHARS, empty=False)
     common = {"schema_version", "ok", "response"}
@@ -663,12 +855,50 @@ def _decode_response_payload(p: dict[str, object]) -> ServiceResponse:
         return StatusResponse(True, _integer(p["registered_shells"], "registered_shells"), _integer(p["dirty_generation"], "dirty_generation"), _integer(p["durable_generation"], "durable_generation"), _boolean(p["write_active"], "write_active"), _boolean(p["durability_degraded"], "durability_degraded"), None if error is None else _safe_external_text_from_wire(error, "last_error"), _integer(p["recovery_item_count"], "recovery_item_count"), _safe_external_text_list(p["diagnostics"], "diagnostics"))
     if response == "snapshot" and ok: _exact(p, common | {"durable_generation"}, response); return SnapshotResponse(_integer(p["durable_generation"], "durable_generation"))
     if response == "restore_list" and ok:
-        _exact(p, common | {"workspace_id", "items", "diagnostics"}, response); items = _object_list(p["items"], "items", _item); workspace = p["workspace_id"]
+        optional = {"next_offset", "roster_token", "captured_at"}
+        _exact(p, common | {"workspace_id", "items", "diagnostics"} | (p.keys() & optional), response)
+        items = _object_list(p["items"], "items", _item)
+        workspace = p["workspace_id"]
         if (workspace is None) != (not items): raise ValueError("workspace_id must be null iff items empty")
-        return RestoreListResponse(None if workspace is None else _id(workspace, "workspace_id"), items, _safe_external_text_list(p["diagnostics"], "diagnostics"))
+        if ("next_offset" in p and "roster_token" not in p) or (workspace is None and p.keys() & optional):
+            raise ValueError("invalid restore list pagination")
+        return RestoreListResponse(
+            None if workspace is None else _id(workspace, "workspace_id"), items,
+            _safe_external_text_list(p["diagnostics"], "diagnostics"),
+            _integer(p["next_offset"], "next_offset", 1, MAX_ITEMS - 1) if "next_offset" in p else None,
+            _opaque_token(p["roster_token"], "roster_token") if "roster_token" in p else None,
+            _string(p.get("captured_at", ""), "captured_at", 40),
+        )
+    if response == "restore_options" and ok:
+        _exact(p, common | {"tool", "directory", "options", "next_offset"}, response)
+        values = p["options"]
+        if not isinstance(values, list) or len(values) > RESTORE_OPTIONS_PAGE_SIZE:
+            raise ValueError("invalid restore options page")
+        options = tuple(_option(value) for value in values)
+        if len({option.token for option in options}) != len(options):
+            raise ValueError("duplicate restore option tokens")
+        next_offset = p["next_offset"]
+        return RestoreOptionsResponse(
+            _id(p["tool"], "tool"), _absolute(p["directory"], "directory"), options,
+            None if next_offset is None else _integer(next_offset, "next_offset", 1),
+        )
     if response == "restore_result" and ok:
-        _exact(p, common | {"workspace_id", "attempt_id", "outcomes", "remaining_item_ids"}, response)
-        return RestoreResultResponse(_id(p["workspace_id"], "workspace_id"), _id(p["attempt_id"], "attempt_id"), _object_list(p["outcomes"], "outcomes", _outcome), _id_list(p["remaining_item_ids"], "remaining_item_ids"))
+        _exact(p, common | {"workspace_id", "attempt_id", "outcomes", "remaining_item_ids"} | (p.keys() & {"summary"}), response)
+        outcomes = _object_list(p["outcomes"], "outcomes", _outcome)
+        remaining = _id_list(p["remaining_item_ids"], "remaining_item_ids")
+        summary = None
+        if "summary" in p:
+            value = p["summary"]
+            if not isinstance(value, dict) or outcomes or remaining:
+                raise ValueError("invalid restore summary")
+            _exact(value, _RESTORE_SUMMARY_KEYS, "restore summary")
+            counts = {key: _integer(count, key, 0, MAX_ITEMS) for key, count in value.items()}
+            if sum(count for key, count in counts.items() if key != "remaining") > MAX_ITEMS:
+                raise ValueError("restore summary exceeds item limit")
+            summary = RestoreResultSummary(**counts)
+        return RestoreResultResponse(
+            _id(p["workspace_id"], "workspace_id"), _id(p["attempt_id"], "attempt_id"), outcomes, remaining, summary,
+        )
     if response == "discard" and ok:
         _exact(p, common | {"workspace_id", "discarded"}, response)
         if p["discarded"] is not True: raise ValueError("discarded must be true")
@@ -705,7 +935,7 @@ def _item_dict(item: RecoveryItemView) -> dict[str, object]:
         raise ValueError("directory_warning lacks safe external provenance")
     if item.replay_display is not None and not isinstance(item.replay_display, RedactedDisplay):
         raise ValueError("replay_display lacks classifier provenance")
-    return {"item_id": item.item_id, "shell_id": item.shell_id, "reason": item.reason.value, "level": item.level.value, "directory": item.directory, "directory_warning": None if item.directory_warning is None else item.directory_warning.value, "replay_display": None if item.replay_display is None else item.replay_display.value, "replay_eligible": item.replay_eligible, "resume_command": item.resume_command, "resume_summary": item.resume_summary, "resume_session_count": item.resume_session_count}
+    return {"item_id": item.item_id, "shell_id": item.shell_id, "reason": item.reason.value, "level": item.level.value, "directory": item.directory, "directory_warning": None if item.directory_warning is None else item.directory_warning.value, "replay_display": None if item.replay_display is None else item.replay_display.value, "replay_eligible": item.replay_eligible, "resume_command": item.resume_command, "resume_summary": item.resume_summary, "resume_session_count": item.resume_session_count, **({"bound_session_id": item.bound_session_id} if item.bound_session_id else {}), **({"agent_tool": item.agent_tool} if item.agent_tool else {}), **({"retry_resume_key": item.retry_resume_key} if item.retry_resume_key else {}), **({"launch_uncertain": True} if item.launch_uncertain else {}), **({"uncertain_attempt_id": item.uncertain_attempt_id} if item.uncertain_attempt_id is not None else {})}
 
 
 def _outcome_dict(item: OutcomeView) -> dict[str, object]:
@@ -722,8 +952,38 @@ def _response_to_dict(response: ServiceResponse) -> dict[str, object]:
         if response.last_error is not None and not isinstance(response.last_error, SafeExternalText): raise ValueError("last_error lacks safe external provenance")
         p.update(response="status", ready=response.ready, registered_shells=response.registered_shells, dirty_generation=response.dirty_generation, durable_generation=response.durable_generation, write_active=response.write_active, durability_degraded=response.durability_degraded, last_error=None if response.last_error is None else response.last_error.value, recovery_item_count=response.recovery_item_count, diagnostics=list(_typed_safe_text_values(response.diagnostics, "diagnostics")))
     elif isinstance(response, SnapshotResponse): p.update(response="snapshot", durable_generation=response.durable_generation)
-    elif isinstance(response, RestoreListResponse): p.update(response="restore_list", workspace_id=response.workspace_id, items=[_item_dict(i) for i in _typed_values(response.items, "items", RecoveryItemView)], diagnostics=list(_typed_safe_text_values(response.diagnostics, "diagnostics")))
-    elif isinstance(response, RestoreResultResponse): p.update(response="restore_result", workspace_id=response.workspace_id, attempt_id=response.attempt_id, outcomes=[_outcome_dict(i) for i in _typed_values(response.outcomes, "outcomes", OutcomeView)], remaining_item_ids=list(_id_list(response.remaining_item_ids, "remaining_item_ids")))
+    elif isinstance(response, RestoreListResponse):
+        p.update(
+            response="restore_list", workspace_id=response.workspace_id,
+            items=[_item_dict(i) for i in _typed_values(response.items, "items", RecoveryItemView)],
+            diagnostics=list(_typed_safe_text_values(response.diagnostics, "diagnostics")),
+        )
+        if response.next_offset is not None:
+            p["next_offset"] = response.next_offset
+        if response.roster_token is not None:
+            p["roster_token"] = response.roster_token
+        if response.captured_at:
+            p["captured_at"] = response.captured_at
+    elif isinstance(response, RestoreOptionsResponse):
+        p.update(
+            response="restore_options", tool=response.tool, directory=response.directory,
+            options=[
+                {"token": item.token, "session_id": item.session_id, "summary": item.summary,
+                 "last_activity": item.last_activity}
+                for item in _typed_values(response.options, "options", RestoreOptionView)
+            ],
+            next_offset=response.next_offset,
+        )
+    elif isinstance(response, RestoreResultResponse):
+        p.update(
+            response="restore_result", workspace_id=response.workspace_id, attempt_id=response.attempt_id,
+            outcomes=[_outcome_dict(i) for i in _typed_values(response.outcomes, "outcomes", OutcomeView)],
+            remaining_item_ids=list(_id_list(response.remaining_item_ids, "remaining_item_ids")),
+        )
+        if response.summary is not None:
+            if not isinstance(response.summary, RestoreResultSummary):
+                raise ValueError("invalid restore summary")
+            p["summary"] = {name: getattr(response.summary, name) for name in _RESTORE_SUMMARY_KEYS}
     elif isinstance(response, DiscardResponse): p.update(response="discard", workspace_id=response.workspace_id, discarded=response.discarded)
     elif isinstance(response, ErrorResponse): p.update(ok=False, response="error", error={"code": response.error.code.value, "message": response.error.message})
     else: raise ResponseEncodingError("unsupported response type")

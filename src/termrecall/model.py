@@ -4,6 +4,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from math import isfinite
+from pathlib import PurePosixPath
+import re
 from typing import Any
 
 SCHEMA_VERSION = 1
@@ -14,6 +16,7 @@ MAX_ERROR_MESSAGE_CHARS = 96
 MAX_OUTCOME_MESSAGE_CHARS = 160
 MAX_DIAGNOSTIC_CHARS = 160
 MAX_ITEMS = 256
+ResumeChoices = tuple[tuple[str, str], ...]
 
 
 class RestorationLevel(StrEnum):
@@ -38,6 +41,7 @@ class CommandDisposition(StrEnum):
 class OutcomeKind(StrEnum):
     SUCCESS = "success"
     WARNING = "warning"
+    UNCERTAIN = "uncertain"
     SKIP = "skip"
     FAILURE = "failure"
 
@@ -84,6 +88,22 @@ class CommandRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class PiBinding:
+    session_id: str
+    session_file: str
+
+    def __post_init__(self) -> None:
+        _require_bounded_string(self.session_id, "Pi session ID", MAX_ID_CHARS)
+        _require_bounded_string(self.session_file, "Pi session file", MAX_PATH_CHARS)
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", self.session_id):
+            raise ValueError("invalid Pi session ID")
+        path = PurePosixPath(self.session_file)
+        if (not path.is_absolute() or ".." in path.parts or path.suffix != ".jsonl"
+                or not self.session_file.isprintable()):
+            raise ValueError("invalid Pi session file")
+
+
+@dataclass(frozen=True, slots=True)
 class ShellRecord:
     shell_id: str
     identity: ProcessIdentity
@@ -92,8 +112,14 @@ class ShellRecord:
     last_sequence: int
     command: CommandRecord | None
     termination: TerminationKind | None
+    pi_binding: PiBinding | None = None
 
     def __post_init__(self) -> None:
+        if self.pi_binding is not None and (
+            not isinstance(self.pi_binding, PiBinding) or self.command is None
+            or not self.command.active or self.termination is not None
+        ):
+            raise ValueError("Pi binding requires an active command")
         _require_bounded_string(self.shell_id, "shell_id", MAX_ID_CHARS)
         _require_bounded_string(self.adapter, "adapter", MAX_ID_CHARS)
         _require_bounded_string(self.cwd, "cwd", MAX_PATH_CHARS)
@@ -118,6 +144,8 @@ class RestoreAttempt:
     selected_item_ids: Sequence[str]
     approved_item_ids: Sequence[str]
     outcomes: Sequence[Outcome]
+    resume_choices: ResumeChoices = ()
+    pending: bool = False
 
     def __post_init__(self) -> None:
         _require_bounded_string(self.attempt_id, "attempt_id", MAX_ID_CHARS)
@@ -135,6 +163,9 @@ class RestoreAttempt:
         object.__setattr__(self, "selected_item_ids", selected)
         object.__setattr__(self, "approved_item_ids", approved)
         object.__setattr__(self, "outcomes", outcomes)
+        object.__setattr__(self, "resume_choices", validate_resume_choices(
+            dict(self.resume_choices), approved,
+        ))
 
         _require_unique(selected, "selected item ID")
         _require_unique(approved, "approved item ID")
@@ -144,6 +175,25 @@ class RestoreAttempt:
         if any(outcome.item_id not in selected_set for outcome in outcomes):
             raise ValueError("outcome item must be selected")
         _require_unique((outcome.item_id for outcome in outcomes), "outcome item ID")
+        if not isinstance(self.pending, bool) or (
+            self.pending and (
+                not selected_set
+                or {outcome.item_id for outcome in outcomes} != selected_set
+                or any(outcome.kind is not OutcomeKind.UNCERTAIN for outcome in outcomes)
+            )
+        ):
+            raise ValueError("invalid pending restore attempt")
+
+
+def validate_resume_choices(value: Mapping[str, object], approved: Sequence[str]) -> ResumeChoices:
+    """Validate opaque server lookup keys for explicitly approved items."""
+    result: list[tuple[str, str]] = []
+    approved_ids = set(approved)
+    for item_id, token in value.items():
+        if item_id not in approved_ids or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+            raise ValueError("invalid resume choice")
+        result.append((item_id, token))
+    return tuple(sorted(result))
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +400,7 @@ def _command_from_dict(value: object) -> CommandRecord:
 
 def _shell_to_dict(shell: ShellRecord) -> dict[str, object]:
     return {
+        **({"pi_binding": {"session_id": shell.pi_binding.session_id, "session_file": shell.pi_binding.session_file}} if shell.pi_binding else {}),
         "shell_id": shell.shell_id,
         "identity": _identity_to_dict(shell.identity),
         "adapter": shell.adapter,
@@ -361,7 +412,12 @@ def _shell_to_dict(shell: ShellRecord) -> dict[str, object]:
 
 
 def _shell_from_dict(value: object) -> ShellRecord:
-    payload = _mapping(value, "shell")
+    payload = dict(_mapping(value, "shell"))
+    binding = None
+    if "pi_binding" in payload:
+        raw = _mapping(payload.pop("pi_binding"), "pi_binding")
+        _require_exact_keys(raw, {"session_id", "session_file"}, "pi_binding")
+        binding = PiBinding(_string(raw["session_id"], "session_id"), _string(raw["session_file"], "session_file"))
     _require_exact_keys(
         payload,
         {"shell_id", "identity", "adapter", "cwd", "last_sequence", "command", "termination"},
@@ -385,6 +441,7 @@ def _shell_from_dict(value: object) -> ShellRecord:
         _integer(payload["last_sequence"], "last_sequence"),
         None if command_value is None else _command_from_dict(command_value),
         termination,
+        binding,
     )
 
 
@@ -411,11 +468,15 @@ def _attempt_to_dict(attempt: RestoreAttempt) -> dict[str, object]:
         "selected_item_ids": list(attempt.selected_item_ids),
         "approved_item_ids": list(attempt.approved_item_ids),
         "outcomes": [_outcome_to_dict(outcome) for outcome in attempt.outcomes],
+        **({"resume_choices": dict(attempt.resume_choices)} if attempt.resume_choices else {}),
+        **({"pending": True} if attempt.pending else {}),
     }
 
 
 def _attempt_from_dict(value: object) -> RestoreAttempt:
-    payload = _mapping(value, "restore attempt")
+    payload = dict(_mapping(value, "restore attempt"))
+    choices = _mapping(payload.pop("resume_choices", {}), "resume choices")
+    pending = payload.pop("pending", False)
     _require_exact_keys(
         payload,
         {"attempt_id", "workspace_id", "selected_item_ids", "approved_item_ids", "outcomes"},
@@ -438,6 +499,8 @@ def _attempt_from_dict(value: object) -> RestoreAttempt:
         selected_item_ids,
         approved_item_ids,
         tuple(_outcome_from_dict(item) for item in outcome_values),
+        validate_resume_choices(choices, approved_item_ids),
+        pending,
     )
 
 

@@ -551,6 +551,24 @@ def test_open_lock_infrastructure_creates_fresh(tmp_path: Path) -> None:
         os.close(dir_fd)
 
 
+def test_open_lock_infrastructure_creates_missing_config_ancestors(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    config_home = home / "xdg" / "config"
+    plan = _lock_plan(
+        tmp_path, may_create_directory=True, may_create_lock=True,
+        dir_path=str(config_home / "termrecall"),
+    )
+    dir_fd, lock_fd = open_lock_infrastructure(plan, UID)
+    try:
+        validate_lock_infrastructure(plan, dir_fd, lock_fd, UID)
+        assert stat.S_IMODE(config_home.stat().st_mode) == 0o700
+        assert stat.S_IMODE(config_home.parent.stat().st_mode) == 0o700
+    finally:
+        os.close(lock_fd)
+        os.close(dir_fd)
+
+
 def test_open_lock_infrastructure_opens_preexisting_safe(tmp_path: Path) -> None:
     dir_path = tmp_path / "tr-config"
     dir_path.mkdir(mode=0o700)

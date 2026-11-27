@@ -15,13 +15,18 @@ _script = Path(__file__)
 _metadata = _script.stat(follow_symlinks=False)
 if _script.is_symlink() or not stat.S_ISREG(_metadata.st_mode):
     raise SystemExit("refused: unsafe installer probe")
-if _metadata.st_uid != os.getuid() or _metadata.st_mode & 0o022:
-    raise SystemExit("refused: unsafe installer probe ownership or mode")
+_STAGE_HINT = " Run ./install.sh for the exact private-copy command, or see docs/INSTALL.md."
+if _metadata.st_uid != os.getuid():
+    raise SystemExit("refused: installer probe is owned by another user; use a copy you own")
+if _metadata.st_mode & 0o022:
+    raise SystemExit("refused: installer probe is writable by group or others." + _STAGE_HINT)
 _src_metadata = _SRC.stat(follow_symlinks=False)
 if _SRC.is_symlink() or not stat.S_ISDIR(_src_metadata.st_mode):
     raise SystemExit("refused: unsafe source package directory")
-if _src_metadata.st_uid != os.getuid() or _src_metadata.st_mode & 0o002:
-    raise SystemExit("refused: unsafe source package ownership or mode")
+if _src_metadata.st_uid != os.getuid():
+    raise SystemExit("refused: source package directory is owned by another user; use a copy you own")
+if _src_metadata.st_mode & 0o002:
+    raise SystemExit("refused: source package directory is world writable." + _STAGE_HINT)
 sys.path.insert(0, str(_SRC))
 
 from termrecall.installer_probe import (  # noqa: E402

@@ -9,9 +9,9 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from termrecall.adapters.registry import SUPPORTED_ADAPTERS
-from termrecall.classifier import classify_command
+from termrecall.classifier import _parse_one_simple_command, classify_command
 from termrecall.model import ProcessIdentity, ShellRecord, Snapshot, TerminationKind
-from termrecall.protocol import EventRequest, Operation, RegisterRequest
+from termrecall.protocol import EventRequest, Operation, PiSessionRequest, RegisterRequest
 
 _CAPABILITY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 
@@ -95,8 +95,11 @@ def register_shell(
         if candidate.shell_id == request.shell_id:
             existing_shell = candidate
             break
-    if existing_registration is not None:
-        preserved_sequence = existing_shell.last_sequence if existing_shell else existing_registration.last_sequence
+    same_shell = existing_shell is not None and existing_shell.identity == request.identity
+    if same_shell:
+        preserved_sequence = existing_shell.last_sequence
+    elif existing_registration is not None:
+        preserved_sequence = existing_registration.last_sequence
     else:
         preserved_sequence = request.sequence
     # Construct the ShellRecord (which validates shell_id/cwd) BEFORE minting a
@@ -110,6 +113,8 @@ def register_shell(
         None,
         None,
     )
+    if same_shell and existing_shell.termination is None:
+        shell = replace(shell, command=existing_shell.command, pi_binding=existing_shell.pi_binding)
     capability = capability_factory()
     if any(
         existing.capability == capability
@@ -125,7 +130,10 @@ def register_shell(
             existing_registration.last_command_sequence,
         )
     else:
-        registration = Registration(capability, request.identity, request.sequence, 0)
+        registration = Registration(
+            capability, request.identity, preserved_sequence,
+            shell.command.sequence if shell.command is not None else 0,
+        )
     shells = _replace_or_append_shell(state.snapshot.shells, shell)
     registrations = dict(state.registrations)
     registrations[request.shell_id] = registration
@@ -174,6 +182,24 @@ def apply_event(state: EngineState, request: EventRequest) -> EngineState:
     return EngineState(snapshot, registrations, generation)
 
 
+def bind_pi_session(state: EngineState, request: PiSessionRequest) -> EngineState:
+    """Update the active command after the server has verified its foreground peer."""
+    _, shell = _find_shell(state.snapshot.shells, request.shell_id)
+    command = shell.command
+    if (shell.termination is not None or command is None or not command.active
+            or command.sequence != request.command_sequence):
+        raise ValueError("inactive command instance")
+    if _parse_one_simple_command(command.executable or command.display).executable != "pi":
+        raise ValueError("foreground command is not Pi")
+    if shell.pi_binding == request.binding:
+        return state
+    updated = replace(shell, pi_binding=request.binding)
+    generation = state.dirty_generation + 1
+    snapshot = replace(state.snapshot, generation=generation,
+                       shells=_replace_or_append_shell(state.snapshot.shells, updated))
+    return EngineState(snapshot, state.registrations, generation)
+
+
 def _reduce_shell(
     shell: ShellRecord, registration: Registration, request: EventRequest
 ) -> ShellRecord:
@@ -183,19 +209,19 @@ def _reduce_shell(
         if request.command_sequence <= registration.last_command_sequence:
             raise ValueError("command sequence rejected")
         command = classify_command(request.command, request.command_sequence).record
-        return replace(shell, command=command)
+        return replace(shell, command=command, pi_binding=None)
 
     if request.operation is Operation.COMMAND_FINISHED:
         if request.command_sequence is None:
             raise ValueError("command finish sequence missing")
         if shell.command is None or shell.command.sequence != request.command_sequence:
             raise ValueError("command sequence rejected")
-        return replace(shell, command=None)
+        return replace(shell, command=None, pi_binding=None)
 
     if request.operation is Operation.PROMPT_READY:
         if request.cwd is None:
             raise ValueError("prompt directory missing")
-        return replace(shell, cwd=request.cwd, command=None)
+        return replace(shell, cwd=request.cwd, command=None, pi_binding=None)
 
     if request.operation is Operation.CWD_CHANGED:
         if request.cwd is None:
@@ -203,7 +229,7 @@ def _reduce_shell(
         return replace(shell, cwd=request.cwd)
 
     if request.operation is Operation.EXPLICIT_EXIT:
-        return replace(shell, termination=TerminationKind.EXPLICIT_EXIT)
+        return replace(shell, termination=TerminationKind.EXPLICIT_EXIT, pi_binding=None)
 
     raise ValueError("unsupported lifecycle operation")
 

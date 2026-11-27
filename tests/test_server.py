@@ -21,6 +21,7 @@ import termrecall.server as server_module
 from termrecall.adapters.base import AdapterCapabilities, LaunchAction
 from termrecall.adapters.gnome import GnomeTerminalAdapter
 from termrecall.model import (
+    MAX_ITEMS,
     CommandDisposition,
     CommandRecord,
     Outcome,
@@ -32,6 +33,7 @@ from termrecall.model import (
     RestoreAttempt,
     ShellRecord,
     Snapshot,
+    TerminationKind,
 )
 from termrecall.processes import ProcessProbe, ProcessStatus
 from termrecall.recovery import RecoveryReason, derive_attempt_id, safe_recovery_reason
@@ -132,10 +134,16 @@ class FakeStore:
     def load_recovery(self):
         return self.recovery
 
+    def unresolved_snapshot(self, snapshot):
+        return snapshot
+
     def write_recovery(self, record):
         if self.recovery is None:
             self.recovery = record
             self.written.append(record)
+
+    def begin_attempt(self, attempt):
+        return None
 
     def commit_outcomes(self, workspace_id, attempt, outcomes):
         if self.commit_started is not None:
@@ -148,7 +156,7 @@ class FakeStore:
         for outcome in outcomes:
             if outcome.kind in (OutcomeKind.SUCCESS, OutcomeKind.WARNING) and outcome.item_id not in completed:
                 completed.append(outcome.item_id)
-        committed = RestoreAttempt(attempt.attempt_id, attempt.workspace_id, attempt.selected_item_ids, attempt.approved_item_ids, tuple(outcomes))
+        committed = __import__("dataclasses").replace(attempt, outcomes=tuple(outcomes))
         self.recovery = __import__("dataclasses").replace(self.recovery, attempts=(*self.recovery.attempts, committed), completed_item_ids=tuple(completed))
         self.commits.append((workspace_id, committed, tuple(outcomes)))
         return self.recovery
@@ -745,6 +753,21 @@ async def test_register_accepts_matching_peer_pid(server_factory) -> None:
 
 
 @pytest.mark.asyncio
+async def test_new_tab_still_registers_after_many_explicit_exits(server_factory) -> None:
+    server = server_factory()
+    shells = tuple(
+        ShellRecord(f"exited-shell-{index:04}", IDENTITY, "gnome-terminal", "/srv/app", 1,
+                    None, TerminationKind.EXPLICIT_EXIT)
+        for index in range(MAX_ITEMS - 1)
+    )
+    live = ShellRecord("live-shell-today", IDENTITY, "gnome-terminal", "/srv/live", 1, None, None)
+    server.state = EngineState(Snapshot(1, 4, 100.0, (*shells, live)), {}, 4)
+    reply, _, _ = await dispatch(server, register_wire())
+    assert reply["response"] == "register"
+    assert {shell.shell_id for shell in server.state.snapshot.shells} == {SHELL_ID, live.shell_id}
+
+
+@pytest.mark.asyncio
 async def test_reconnect_returns_resume_sequence_and_rejects_stale_events(
     server_factory,
 ) -> None:
@@ -1036,6 +1059,67 @@ async def test_restore_list_prefers_unresolved_durable_workspace(server_factory,
 
 
 @pytest.mark.asyncio
+async def test_restore_list_pages_a_large_pending_roster_and_detects_a_change(
+    server_factory, tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    directory = tmp_path.joinpath(*(["p" * 120] * 5))
+    directory.mkdir(parents=True)
+    record = recovery_record(tmp_path)
+    base = record.items[1]
+    records = tuple(
+        replace(base, item_id=f"item-{index:03}", shell=replace(base.shell, shell_id=f"recovery-shell-{index:03}", cwd=str(directory)))
+        for index in range(30)
+    )
+    store = FakeStore()
+    store.recovery = replace(record, items=records, created_at=1_787_220_000)
+    server = server_factory(store=store, home=tmp_path)
+    request = {"schema_version": 1, "operation": "restore_list"}
+
+    page, _, _ = await dispatch(server, line(request))
+    assert page["response"] == "restore_list"
+    assert page["captured_at"] == "2026-08-20T10:00:00Z"
+    assert 0 < page["next_offset"] < 30
+    seen = []
+    continuation = {**request, "workspace_id": "workspace-a", "roster_token": page["roster_token"], "offset": page["next_offset"]}
+    while True:
+        seen.extend(item["item_id"] for item in page["items"])
+        if "next_offset" not in page:
+            break
+        page, raw, _ = await dispatch(server, line({**continuation, "offset": page["next_offset"]}))
+        assert page["roster_token"] == continuation["roster_token"]
+        assert len(raw) <= MAX_MESSAGE_BYTES
+    assert seen == [item.item_id for item in records]
+
+    attempt = RestoreAttempt("other-client", "workspace-a", ("item-000",), (),
+                             (Outcome("item-000", OutcomeKind.SUCCESS, "restored"),))
+    store.recovery = replace(store.recovery, attempts=(attempt,), completed_item_ids=("item-000",))
+    stale, _, _ = await dispatch(server, line(continuation))
+    assert stale["error"]["code"] == "workspace_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_restore_list_keeps_ordinary_tabs_with_unreviewable_commands(
+    server_factory, tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    record = recovery_record(tmp_path)
+    plain, idle = record.items
+    command = CommandRecord(1, "tail -f 'server log'", "tail -f 'server log'", CommandDisposition.REPLAYABLE, True)
+    unreviewable = replace(idle, shell=replace(idle.shell, command=command))
+    store = FakeStore()
+    store.recovery = replace(record, items=(plain, unreviewable))
+    server = server_factory(store=store, home=tmp_path)
+    response, _, _ = await dispatch(server, line({"schema_version": 1, "operation": "restore_list"}))
+    assert len(response["items"]) == 2
+    safe, fallback = response["items"]
+    assert safe["replay_eligible"] and safe["replay_display"] == "python3 -m http.server"
+    assert not fallback["replay_eligible"] and fallback["replay_display"] is None
+
+
+@pytest.mark.asyncio
 async def test_restore_retry_list_contains_only_failed_uncompleted_attempt_items(server_factory, tmp_path: Path) -> None:
     previous = RestoreAttempt(
         "attempt-old",
@@ -1134,6 +1218,45 @@ async def test_restore_execute_rejects_client_command_and_unknown_ids(server_fac
     assert unknown == {"schema_version": 1, "ok": False, "response": "error", "error": {"code": "unknown_item", "message": "recovery item rejected"}}
 
 
+def test_failed_terminal_launch_keeps_a_safe_actionable_outcome(tmp_path: Path) -> None:
+    response = TermRecallServer._result(recovery_record(tmp_path), "attempt-a", (
+        Outcome("item-a", OutcomeKind.FAILURE, "native stderr: secret path"),
+        Outcome("item-b", OutcomeKind.SKIP, "directory unavailable"),
+    ))
+
+    assert [item.message.value for item in response.outcomes] == [
+        "terminal launch failed", "directory unavailable",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_large_restore_reports_committed_outcome_counts_when_result_exceeds_frame(
+    server_factory, tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    record = recovery_record(tmp_path)
+    base = record.items[1]
+    ids = tuple(f"recoverable-shell-identifier-{index:03}" for index in range(256))
+    records = tuple(replace(base, item_id=item_id, shell=replace(base.shell, shell_id=item_id)) for item_id in ids)
+    store = FakeStore()
+    store.recovery = replace(record, items=records)
+    outcomes = tuple(Outcome(item_id, OutcomeKind.SUCCESS, "restored") for item_id in ids[:250]) + tuple(
+        Outcome(item_id, kind, "details unavailable")
+        for item_id, kind in zip(ids[250:], [OutcomeKind.FAILURE] * 3 + [OutcomeKind.UNCERTAIN] * 3)
+    )
+    server = server_factory(store=store, adapter=RecordingRecoveryAdapter(outcomes), home=tmp_path)
+    response, raw, _ = await dispatch(server, line({
+        "schema_version": 1, "operation": "restore_execute", "workspace_id": "workspace-a",
+        "selected_item_ids": ids, "approved_item_ids": [],
+    }))
+    assert len(raw) <= MAX_MESSAGE_BYTES
+    assert response["response"] == "restore_result"
+    assert response["summary"] == {"success": 250, "warning": 0, "skip": 0, "failure": 3, "uncertain": 3, "remaining": 6}
+    assert store.recovery.attempts[-1].attempt_id == response["attempt_id"]
+    assert store.recovery.completed_item_ids == ids[:250]
+
+
 @pytest.mark.asyncio
 async def test_restore_retry_only_retries_failed_with_fresh_approval(server_factory, tmp_path: Path) -> None:
     previous = RestoreAttempt("attempt-old", "workspace-a", ("item-a", "item-b"), ("item-a",), (Outcome("item-a", OutcomeKind.FAILURE, "failed"), Outcome("item-b", OutcomeKind.SUCCESS, "restored")))
@@ -1144,6 +1267,128 @@ async def test_restore_retry_only_retries_failed_with_fresh_approval(server_fact
     assert [item.item_id for item in adapter.planned[0]] == ["item-a"]
     assert adapter.planned[0][0].approved_command is None
     assert response["remaining_item_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_restore_retries_the_exact_previously_chosen_conversation(
+    server_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+    from termrecall.backends import RestoreCandidate
+
+    pi = tmp_path / "pi"
+    pi.write_text("#!/bin/sh\nexit 1\n")
+    pi.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    old_key = "a" * 32
+    current = RestoreCandidate(
+        "pi-current", "pi", "current", str(tmp_path), "", "", "", "pi --session current", "timestamp",
+    )
+    older = replace(current, item_id="pi-older", session_id="older", resume_command="pi --session older")
+    monkeypatch.setattr(
+        "termrecall.recovery.resume_options", lambda *args: {"b" * 32: current, old_key: older}
+    )
+    record = recovery_record(tmp_path)
+    first, second = record.items
+    command = CommandRecord(1, "pi", "pi", CommandDisposition.REPLAYABLE, True)
+    store = FakeStore()
+    store.recovery = replace(record, items=(replace(first, shell=replace(first.shell, command=command)), second))
+    adapter = RecordingRecoveryAdapter((Outcome("item-a", OutcomeKind.FAILURE, "unavailable"),))
+    server = server_factory(store=store, adapter=adapter, home=tmp_path)
+    response, _, _ = await dispatch(server, line({
+        "schema_version": 1, "operation": "restore_execute", "workspace_id": "workspace-a",
+        "selected_item_ids": ["item-a"], "approved_item_ids": ["item-a"],
+        "resume_choices": {"item-a": old_key},
+    }))
+    assert adapter.planned[0][0].approved_command == "pi --session older"
+    assert store.recovery.attempts[-1].resume_choices == (("item-a", old_key),)
+    attempt_id = response["attempt_id"]
+    listed, _, _ = await dispatch(server, line({
+        "schema_version": 1, "operation": "restore_list", "workspace_id": "workspace-a",
+        "attempt_id": attempt_id,
+    }))
+    assert listed["items"][0]["retry_resume_key"] == old_key
+    adapter.outcomes = None
+    response, _, _ = await dispatch(server, line({
+        "schema_version": 1, "operation": "restore_retry", "workspace_id": "workspace-a",
+        "attempt_id": attempt_id, "approved_item_ids": ["item-a"],
+    }))
+    assert adapter.planned[1][0].approved_command == "pi --session older"
+    assert response["outcomes"][0]["kind"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_restore_options_uses_daemon_catalog_for_the_pending_tab(
+    server_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    configured = tmp_path / "daemon-codex"
+    rollouts = configured / "sessions/2026/08/20"
+    rollouts.mkdir(parents=True)
+    executable = tmp_path / "codex"
+    executable.write_text('#!/bin/sh\nprintf probe > "$0.probed"\n')
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(configured))
+    ids = [f"01a014ef-679a-7e53-9129-{number:012d}" for number in range(14)]
+    for minute, session_id in enumerate(ids):
+        stamp = f"2026-08-20T10:{minute:02d}:00Z"
+        rollout = rollouts / f"rollout-2026-08-20T10-{minute:02d}-00-{session_id}.jsonl"
+        cwd = str(tmp_path / "unrelated") if minute == 13 else str(tmp_path)
+        rollout.write_bytes(line({
+            "timestamp": stamp, "type": "session_meta", "payload": {"id": session_id, "cwd": cwd},
+        }) + line({
+            "timestamp": stamp, "type": "event_msg",
+            "payload": {"role": "user", "content": [{"type": "input_text", "text": "Continue the synthetic conversation"}]},
+        }))
+
+    record = recovery_record(tmp_path)
+    first, second = record.items
+    command = CommandRecord(1, "codex", "codex", CommandDisposition.REPLAYABLE, True)
+    store = FakeStore()
+    store.recovery = replace(record, items=(replace(first, shell=replace(first.shell, command=command)), second))
+    adapter = RecordingRecoveryAdapter()
+    server = server_factory(store=store, adapter=adapter, home=tmp_path)
+    request = {"schema_version": 1, "operation": "restore_options", "workspace_id": "workspace-a", "item_id": "item-a"}
+
+    page, raw, _ = await dispatch(server, line(request))
+    assert page["response"] == "restore_options"
+    assert page["tool"] == "codex" and page["directory"] == str(tmp_path)
+    assert [option["session_id"] for option in page["options"]] == ids[12:0:-1]
+    assert page["options"][0]["summary"] == "Continue the synthetic conversation"
+    assert page["options"][0]["last_activity"] == "2026-08-20T10:12:00Z"
+    assert str(configured).encode() not in raw and b"argv" not in raw
+    older, _, _ = await dispatch(server, line({**request, "offset": page["next_offset"]}))
+    assert [option["session_id"] for option in older["options"]] == [ids[0]]
+    assert older["next_offset"] is None
+
+    prior = RestoreAttempt("attempt-old", "workspace-a", ("item-a",), ("item-a",),
+                           (Outcome("item-a", OutcomeKind.FAILURE, "failed"),),
+                           resume_choices=(("item-a", older["options"][0]["token"]),))
+    store.recovery = replace(store.recovery, attempts=(prior,))
+    pinned, _, _ = await dispatch(server, line({**request, "attempt_id": "attempt-old"}))
+    assert pinned["options"] == older["options"]
+
+    other, _, _ = await dispatch(server, line({**request, "item_id": "item-b"}))
+    assert other["error"]["code"] == "unknown_item"
+    stale_workspace, _, _ = await dispatch(server, line({**request, "workspace_id": "old"}))
+    assert stale_workspace["error"]["code"] == "workspace_mismatch"
+    assert not adapter.planned and not store.written and not store.commits
+    assert not executable.with_suffix(".probed").exists()
+
+    (rollouts / f"rollout-2026-08-20T10-00-00-{ids[0]}.jsonl").write_bytes(line({
+        "timestamp": "2026-08-20T10:00:00Z", "type": "session_meta",
+        "payload": {"id": ids[0], "cwd": str(tmp_path / "unrelated")},
+    }))
+    adapter.outcomes = (Outcome("item-a", OutcomeKind.SKIP, "selected conversation unavailable"),)
+    retried, _, _ = await dispatch(server, line({
+        "schema_version": 1, "operation": "restore_retry", "workspace_id": "workspace-a",
+        "attempt_id": "attempt-old", "approved_item_ids": ["item-a"],
+    }))
+    assert retried["outcomes"][0]["message"] == "selected conversation unavailable"
+    assert adapter.planned == [()]
+    assert all(not action.argv for action in adapter.executed[0][0])
 
 
 @pytest.mark.asyncio
@@ -1419,7 +1664,7 @@ async def test_different_workspace_discard_is_not_blocked_by_restore(
 
 
 @pytest.mark.asyncio
-async def test_gnome_timeout_is_retryable_and_persisted_without_waiting_ten_seconds(
+async def test_gnome_timeout_requires_confirmation_before_retry(
     server_factory, tmp_path: Path
 ) -> None:
     received: list[float] = []
@@ -1454,9 +1699,29 @@ async def test_gnome_timeout_is_retryable_and_persisted_without_waiting_ten_seco
     )
 
     assert received == [0.01]
-    assert response["outcomes"][0]["kind"] == "failure"
-    assert store.commits[0][2][0].kind is OutcomeKind.FAILURE
-    assert "retryable" in store.commits[0][2][0].message
+    assert response["outcomes"][0]["kind"] == "uncertain"
+    assert store.commits[0][2][0].kind.value == "uncertain"
+    attempt_id = response["attempt_id"]
+    restarted_server = server_factory(store=store, adapter=adapter, home=tmp_path)
+    listed, _, _ = await dispatch(restarted_server, line({"schema_version": 1, "operation": "restore_list"}))
+    assert listed["items"][0]["uncertain_attempt_id"] == attempt_id
+    assert "uncertain_attempt_id" not in listed["items"][1]
+    same, _, _ = await dispatch(server, line({
+        "schema_version": 1, "operation": "restore_execute", "workspace_id": "workspace-a",
+        "selected_item_ids": ["item-a"], "approved_item_ids": [],
+    }))
+    assert same["error"]["code"] == "confirm_uncertain"
+
+    retry = {
+        "schema_version": 1, "operation": "restore_retry", "workspace_id": "workspace-a",
+        "attempt_id": attempt_id, "approved_item_ids": [],
+    }
+    rejected, _, _ = await dispatch(server, line(retry))
+    assert rejected["error"]["code"] == "confirm_uncertain"
+    assert received == [0.01]
+    accepted, _, _ = await dispatch(server, line({**retry, "confirm_uncertain": True}))
+    assert accepted["outcomes"][0]["kind"] == "uncertain"
+    assert received == [0.01, 0.01]
 
 
 @pytest.mark.asyncio

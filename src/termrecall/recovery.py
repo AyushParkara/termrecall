@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
 from collections.abc import Callable, Set as AbstractSet, Sequence
@@ -14,20 +15,44 @@ from pathlib import Path
 
 from termrecall.adapters.base import LaunchAction, LaunchItem, TerminalAdapter
 from termrecall.adapters.registry import SUPPORTED_ADAPTERS
-from termrecall.adapters.resume import build_resume_argv, find_resume_adapter
+from termrecall.pi_capture import resolve_bound_pi
 from termrecall.classifier import _parse_one_simple_command
 from termrecall.model import (
     CommandDisposition,
+    CommandRecord,
     RecoveryItemRecord,
     RecoveryRecord,
     RestorationLevel,
     RestoreAttempt,
+    ResumeChoices,
     SCHEMA_VERSION,
     ShellRecord,
     Snapshot,
+    validate_resume_choices,
 )
 from termrecall.processes import ProcessProbe, ProcessStatus
-from termrecall.protocol import SafeExternalText
+from termrecall.protocol import RedactedDisplay, SafeExternalText
+from termrecall.resume_selection import resume_options
+
+
+def captured_agent_tool(command: CommandRecord | None) -> str:
+    if command is None or not command.active:
+        return ""
+    try:
+        name = _parse_one_simple_command(command.executable or command.display).executable
+    except ValueError:
+        return ""
+    return name if name in {"pi", "codex", "opencode", "hermes", "claude", "omp"} else ""
+
+
+def reviewed_replay_display(command: CommandRecord | None) -> RedactedDisplay | None:
+    """Only offer ordinary replay when the stored command can be reviewed."""
+    if command is None or command.disposition is not CommandDisposition.REPLAYABLE or captured_agent_tool(command):
+        return None
+    try:
+        return RedactedDisplay.from_command_record(command)
+    except ValueError:
+        return None
 
 
 class RecoveryReason(StrEnum):
@@ -127,13 +152,8 @@ def reconcile(
         directory, warning = resolve(Path(shell.cwd), home)
         command = shell.command
         supported = shell.adapter in SUPPORTED_ADAPTERS
-        eligible = bool(
-            supported
-            and command is not None
-            and command.active
-            and command.disposition is CommandDisposition.REPLAYABLE
-            and command.executable is not None
-        )
+        display = reviewed_replay_display(command) if supported else None
+        eligible = display is not None
         items.append(
             RecoveryItem(
                 item_id=shell.shell_id,
@@ -148,7 +168,7 @@ def reconcile(
                 ),
                 directory=directory,
                 directory_warning=warning,
-                replay_display=command.display if command is not None else None,
+                replay_display=display.value if display is not None else None,
                 replay_eligible=eligible,
             )
         )
@@ -204,13 +224,8 @@ def workspace_from_record(record: RecoveryRecord, home: Path) -> RecoveryWorkspa
         directory, warning = resolve_directory(Path(stored.shell.cwd), home)
         command = stored.shell.command
         supported = stored.shell.adapter in SUPPORTED_ADAPTERS
-        eligible = bool(
-            supported
-            and command is not None
-            and command.active
-            and command.disposition is CommandDisposition.REPLAYABLE
-            and command.executable is not None
-        )
+        display = reviewed_replay_display(command) if supported else None
+        eligible = display is not None
         try:
             reason = RecoveryReason(stored.reason)
         except ValueError:
@@ -230,7 +245,7 @@ def workspace_from_record(record: RecoveryRecord, home: Path) -> RecoveryWorkspa
                 level,
                 directory,
                 warning,
-                command.display if command else None,
+                display.value if display is not None else None,
                 eligible,
             )
         )
@@ -244,6 +259,7 @@ def derive_attempt_id(
     adapter: TerminalAdapter,
     *,
     source_attempt_id: str | None = None,
+    resume_choices: ResumeChoices = (),
 ) -> str:
     identity: dict[str, object] = {
         "workspace_id": workspace_id,
@@ -253,6 +269,8 @@ def derive_attempt_id(
     }
     if source_attempt_id is not None:
         identity["source_attempt_id"] = source_attempt_id
+    if resume_choices:
+        identity["resume_choices"] = dict(resume_choices)
     return hashlib.sha256(_canonical_json(identity)).hexdigest()[:24]
 
 
@@ -265,13 +283,18 @@ def build_attempt(
     *,
     source_attempt_id: str | None = None,
     home: Path | None = None,
+    resume_choices: ResumeChoices = (),
 ) -> tuple[RestoreAttempt, Sequence[LaunchAction]]:
     selected = tuple(selected_item_ids)
     approved = frozenset(approved_item_ids)
+    choices = dict(validate_resume_choices(dict(resume_choices), tuple(approved)))
+    home = home or Path.home()
     item_by_id = {item.item_id: item for item in record.items}
     launches: list[LaunchItem] = []
     missing_executable: set[str] = set()
     unsupported_adapter: set[str] = set()
+    unavailable_resume: set[str] = set()
+    supports_native_argv = getattr(adapter, "supports_native_argv", False)
     for item_id in selected:
         stored = item_by_id[item_id]
         if stored.shell.adapter not in SUPPORTED_ADAPTERS:
@@ -279,61 +302,40 @@ def build_attempt(
             continue
         command = stored.shell.command
         approved_command: str | None = None
+        native_argv = None
+        directory, directory_warning = resolve_directory(Path(stored.shell.cwd), home)
+        tool = captured_agent_tool(command)
+        if item_id in choices:
+            candidate = (
+                resume_options(tool, directory, home).get(choices[item_id])
+                if not directory_warning else None
+            )
+            if not candidate:
+                unavailable_resume.add(item_id)
+                continue
+            argv = tuple(shlex.split(candidate.resume_command))
+            if not argv or executable_resolver(argv[0]) is None:
+                unavailable_resume.add(item_id)
+                continue
+            if supports_native_argv:
+                native_argv = argv
+            else:
+                approved_command = candidate.resume_command
         if item_id in approved and command is not None and command.active:
-            # First, try the session-resume path: if the captured launch
-            # command is a recognized session-persistent tool (codex, opencode,
-            # pi, hermes, ...), substitute the tool's native resume argv.  The
-            # resume argv is a fixed, hand-verified argv (never reconstructed
-            # from user input) so it bypasses the replay-classifier expansion
-            # surface; resume relies on the tool's own cwd-keyed session lookup.
-            executable_name: str | None = None
-            captured_text = command.executable if command.executable else command.display
-            if captured_text:
-                try:
-                    parsed_for_resume = _parse_one_simple_command(captured_text)
-                    executable_name = parsed_for_resume.executable
-                except ValueError:
-                    executable_name = None
-            resume_adapter = find_resume_adapter(executable_name) if executable_name else None
-            if resume_adapter is not None:
-                session_id: str | None = None
-                # The server/recovery process is not the agent process, so
-                # never use its ambient session environment. Resolve only from
-                # the captured shell's cwd and matching tool store.
-                try:
-                    from termrecall.sessions import find_sessions_for_cwd
-                    matches = find_sessions_for_cwd(str(Path(stored.shell.cwd)))
-                    matches = [session for session in matches if session.tool == resume_adapter.executable]
-                    session_id = matches[0].session_id if matches else None
-                except (OSError, ValueError, KeyError):
-                    session_id = None
-                resume_argv = build_resume_argv(resume_adapter, session_id)
-                resume_executable = resume_argv[0] if resume_argv else None
-                if resume_executable and executable_resolver(resume_executable) is None:
-                    missing_executable.add(item_id)
-                else:
-                    approved_command = " ".join(resume_argv)
-            elif (
-                command.disposition is CommandDisposition.REPLAYABLE
-                and command.executable is not None
-            ):
-                # Plain replayable command: use the same canonical ParsedCommand
-                # representation the classifier produces so classification and
-                # replay agree on what the executable is.
-                try:
-                    parsed = _parse_one_simple_command(command.executable)
-                except ValueError:
-                    parsed = None
-                if (
-                    parsed is None
-                    or not parsed.executable
-                    or executable_resolver(parsed.executable) is None
-                ):
+            if tool:
+                if (item_id not in choices and stored.shell.adapter == "gnome-terminal"
+                        and supports_native_argv and not directory_warning and tool == "pi"):
+                    native_argv = resolve_bound_pi(stored.shell.pi_binding, home) or None
+                if item_id not in choices and (not native_argv or executable_resolver(native_argv[0]) is None):
+                    unavailable_resume.add(item_id)
+                    continue
+            elif command.executable and reviewed_replay_display(command) is not None:
+                executable = _parse_one_simple_command(command.executable).executable
+                if executable_resolver(executable) is None:
                     missing_executable.add(item_id)
                 else:
                     approved_command = command.executable
-        directory, _ = resolve_directory(Path(stored.shell.cwd), home or Path.home())
-        launches.append(LaunchItem(item_id, directory, approved_command))
+        launches.append(LaunchItem(item_id, directory, approved_command, native_argv))
 
     attempt_id = derive_attempt_id(
         record.workspace_id,
@@ -341,8 +343,11 @@ def build_attempt(
         approved,
         adapter,
         source_attempt_id=source_attempt_id,
+        resume_choices=tuple(choices.items()),
     )
-    attempt = RestoreAttempt(attempt_id, record.workspace_id, selected, tuple(sorted(approved)), ())
+    attempt = RestoreAttempt(
+        attempt_id, record.workspace_id, selected, tuple(sorted(approved)), (), tuple(choices.items()),
+    )
     actions = tuple(adapter.plan(tuple(launches)))
     actions = (
         *actions,
@@ -355,6 +360,10 @@ def build_attempt(
             )
             for item_id in selected
             if item_id in unsupported_adapter
+        ),
+        *(
+            LaunchAction((item_id,), (), RestorationLevel.UNAVAILABLE, ("selected conversation unavailable",))
+            for item_id in selected if item_id in unavailable_resume
         ),
     )
     if missing_executable:

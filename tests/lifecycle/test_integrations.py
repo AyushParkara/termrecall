@@ -419,8 +419,7 @@ def test_plan_integrations_bash_enable_writes_bashrc_mutation_and_backup(tmp_pat
     paths.bashrc.chmod(0o644)
     request = _make_setup_request(paths, bash=DesiredState.ENABLE, autostart=DesiredState.PRESERVE, chooser=DesiredState.PRESERVE)
     plan = plan_integrations(request, paths, prior=None, uid=UID)
-    assert len(plan.bash) == 1
-    mutation = plan.bash[0]
+    mutation, hook = plan.bash
     assert mutation.path == paths.bashrc
     assert mutation.before.kind is ObjectKind.FILE
     assert mutation.before.content == b"alias ll='ls -l'\n"
@@ -429,6 +428,12 @@ def test_plan_integrations_bash_enable_writes_bashrc_mutation_and_backup(tmp_pat
     assert mutation.after.kind is ObjectKind.FILE
     assert mutation.after.content == b"alias ll='ls -l'\n" + b"\n" + expected_after
     assert mutation.after.mode == 0o644  # mode preserved
+    assert hook.path == paths.bash_integration
+    assert hook.before.kind is ObjectKind.ABSENT
+    assert hook.after.kind is ObjectKind.FILE
+    assert hook.after.mode == 0o600
+    packaged_hook = Path(__file__).parents[2] / "src/termrecall/data/bash/termrecall.bash"
+    assert hook.after.content == packaged_hook.read_bytes()
     # durable private backup is planned before first edit
     assert plan.bash_backup is not None
     assert plan.bash_backup.kind is ObjectKind.FILE
@@ -456,6 +461,18 @@ def test_plan_integrations_bash_backup_reused_across_later_edits(tmp_path: Path)
     assert plan.bash_backup == backup
     assert plan.bash[0].after.kind is ObjectKind.FILE
     assert plan.bash[0].after.content == original
+
+
+def test_plan_integrations_bash_enable_refuses_unowned_hook(tmp_path: Path) -> None:
+    paths, _ = _make_paths(tmp_path)
+    paths.bash_integration.parent.mkdir(parents=True, exist_ok=True)
+    paths.bash_integration.write_bytes(b"# user hook\n")
+    request = _make_setup_request(
+        paths, bash=DesiredState.ENABLE, autostart=DesiredState.PRESERVE, chooser=DesiredState.PRESERVE,
+    )
+    with pytest.raises(ValueError, match="Bash integration file does not match the manifest"):
+        plan_integrations(request, paths, prior=None, uid=UID)
+    assert paths.bash_integration.read_bytes() == b"# user hook\n"
 
 
 def test_plan_integrations_bash_disable_leaves_empty_bashrc_file(tmp_path: Path) -> None:
@@ -699,7 +716,7 @@ def test_plan_installed_integrations_dry_run_is_pure_and_unchanged(tmp_path: Pat
     )
     # planning is read-only: no writer is invoked and the tree is byte-identical
     plan = plan_installed_integrations(request, paths, prior=prior, uid=UID)
-    assert len(plan.bash) == 1
+    assert {mutation.path for mutation in plan.bash} == {paths.bashrc, paths.bash_integration}
     assert len(plan.autostart) == 1
     assert len(plan.chooser) == 1
     assert _snapshot_tree(paths.home) == before_fs

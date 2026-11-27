@@ -116,6 +116,7 @@ class InstallerCase:
             "LAUNCH_FLAGS": "",
             "TR_SKIP_PREREQ": "1",
             "TR_SKIP_BUILD": "1",
+            "TR_SKIP_SOURCE_PERMCHECK": "1",
         }
         base.update(extra)
         return base
@@ -137,6 +138,22 @@ class InstallerCase:
 @pytest.fixture
 def installer_case(tmp_path: Path) -> InstallerCase:
     return InstallerCase(tmp_path)
+
+
+def test_build_root_uses_an_owned_parent_when_tmpdir_is_shared(installer_case: InstallerCase) -> None:
+    runtime = installer_case.tmp / "runtime"
+    runtime.mkdir(mode=0o700)
+    cleanup_args = installer_case.tmp / "cleanup-args"
+    env = installer_case.env(
+        TMPDIR="/tmp", XDG_RUNTIME_DIR=str(runtime), TR_RECORD_CLEANUP=str(cleanup_args),
+    )
+
+    result = installer_case.run(["--commands-only"], env=env)
+
+    assert result.returncode == 0, result.stderr.decode()
+    build_root, parent, *_ = cleanup_args.read_text().splitlines()
+    assert Path(parent) == runtime
+    assert Path(build_root).parent == runtime
 
 
 # ---------------------------------------------------------------------------
@@ -301,6 +318,14 @@ def test_refuses_missing_python(installer_case) -> None:
 def test_delegate_status_precedence(installer_case, child, cleanup) -> None:
     result = installer_case.run_with_statuses(child, cleanup)
     assert result.returncode == (child if child else (7 if cleanup else 0))
+
+
+def test_failed_build_preserves_the_pre_delegate_exit_status(installer_case) -> None:
+    env = installer_case.env(TR_SKIP_BUILD="0", BUILD_FRONTEND="false")
+    result = installer_case.run(["--full"], env=env)
+    assert result.returncode == 3
+    assert b"wheel build failed" in result.stderr
+    assert b"Illegal number" not in result.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -492,3 +517,88 @@ def test_dry_run_real_source_makes_zero_writes(tmp_path) -> None:
     assert b"TermRecall installer plan" in result.stdout
     assert b"Mode: full" in result.stdout
     assert b"Actions:" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# new-user friendly refusals: source permissions and build prerequisites
+# ---------------------------------------------------------------------------
+
+
+def _tool_path(tmp_path: Path, *, fake_uv: str | None = None) -> str:
+    """A PATH holding only the utilities install.sh needs, optionally a fake uv."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("sh", "mktemp", "chmod", "stat", "id", "dirname", "sed", "find", "tail", "ls", "head", "cat"):
+        target = shutil.which(name)
+        assert target
+        (bin_dir / name).symlink_to(target)
+    if fake_uv is not None:
+        uv = bin_dir / "uv"
+        uv.write_text(fake_uv)
+        uv.chmod(0o755)
+    return str(bin_dir)
+
+
+def test_group_writable_source_prints_exact_staging_command(installer_case) -> None:
+    installer_case.source.chmod(0o775)
+    env = installer_case.env(TR_SKIP_SOURCE_PERMCHECK="0")
+    result = installer_case.run(["--commands-only", "--dry-run"], env=env)
+    assert result.returncode == 3
+    err = result.stderr.decode()
+    assert "writable by group or others" in err
+    assert "umask 077" in err
+    assert "cp -R --no-preserve=mode,ownership --" in err
+    assert f"'{installer_case.source}'/." in err
+    assert "chmod -R go-w" in err
+    assert "./install.sh --commands-only --dry-run" in err
+    # The refusal never relaxes or alters the original tree.
+    assert stat.S_IMODE(installer_case.source.stat().st_mode) == 0o775
+    assert not list(installer_case.tmpdir.iterdir())
+
+
+def test_private_source_passes_permission_preflight(installer_case) -> None:
+    installer_case.source.chmod(0o700)
+    env = installer_case.env(TR_SKIP_SOURCE_PERMCHECK="0")
+    result = installer_case.run(["--full"], env=env)
+    assert result.returncode == 0, result.stderr
+
+
+def test_group_writable_probe_file_is_refused_too(installer_case) -> None:
+    installer_case.source.chmod(0o755)
+    (installer_case.source / "installer_probe.py").chmod(0o775)
+    env = installer_case.env(TR_SKIP_SOURCE_PERMCHECK="0")
+    result = installer_case.run(["--full"], env=env)
+    assert result.returncode == 3
+    assert b"installer_probe.py is writable by group or others" in result.stderr
+
+
+def test_missing_uv_prints_exact_fix(installer_case, tmp_path) -> None:
+    env = installer_case.env(TR_SKIP_BUILD="0", PATH=_tool_path(tmp_path))
+    result = installer_case.run(["--full"], env=env)
+    assert result.returncode == 3
+    err = result.stderr.decode()
+    assert "uv is not installed" in err
+    assert "pipx install uv" in err
+    assert "wheel build failed" not in err
+
+
+def test_missing_setuptools_wheel_prints_exact_fix(installer_case, tmp_path) -> None:
+    path = _tool_path(tmp_path, fake_uv="#!/bin/sh\ncat >/dev/null\nexit 1\n")
+    env = installer_case.env(TR_SKIP_BUILD="0", PATH=path)
+    result = installer_case.run(["--full"], env=env)
+    assert result.returncode == 3
+    err = result.stderr.decode()
+    assert "setuptools>=77 is not available offline" in err
+    assert "uv run --no-project --python 3.12 --with 'setuptools>=77' python -c pass" in err
+    assert "UV_FIND_LINKS=/absolute/path/to/wheels ./install.sh --full" in err
+
+
+def test_custom_build_frontend_skips_uv_preflight_and_shows_build_output(installer_case, tmp_path) -> None:
+    frontend = tmp_path / "frontend.sh"
+    frontend.write_text("#!/bin/sh\necho custom-frontend-exploded >&2\nexit 9\n")
+    frontend.chmod(0o755)
+    env = installer_case.env(TR_SKIP_BUILD="0", BUILD_FRONTEND=str(frontend), PATH=_tool_path(tmp_path))
+    result = installer_case.run(["--full"], env=env)
+    assert result.returncode == 3
+    assert b"custom-frontend-exploded" in result.stderr
+    assert b"uv is not installed" not in result.stderr

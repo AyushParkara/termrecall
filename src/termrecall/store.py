@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import secrets
@@ -21,6 +22,7 @@ from termrecall.model import (
     OutcomeKind,
     RecoveryRecord,
     RestoreAttempt,
+    ShellRecord,
     Snapshot,
     recovery_from_dict,
     recovery_to_dict,
@@ -116,6 +118,33 @@ class SnapshotStore:
         with self._transaction():
             return self._load_recovery_unlocked()
 
+    @staticmethod
+    def _resolved_shell_name(shell: ShellRecord) -> str:
+        identity = shell.identity
+        value = json.dumps((shell.shell_id, identity.boot_id, identity.pid, identity.start_time))
+        return f"resolved-shell-{hashlib.sha256(value.encode()).hexdigest()}.json"
+
+    @staticmethod
+    def _validate_resolved_shell(payload: object) -> None:
+        if payload != {"schema_version": SCHEMA_VERSION, "resolved": True}:
+            raise ValueError("invalid resolved shell marker")
+
+    def _shell_is_resolved_unlocked(self, shell: ShellRecord) -> bool:
+        try:
+            payload = self._read_json(
+                self._resolved_shell_name(shell), maximum=MAX_TOMBSTONE_BYTES, kind="resolved shell",
+            )
+        except FileNotFoundError:
+            return False
+        self._validate_resolved_shell(payload)
+        return True
+
+    def unresolved_snapshot(self, snapshot: Snapshot) -> Snapshot:
+        """Exclude completed or discarded process identities from reconciliation."""
+        with self._transaction():
+            shells = tuple(shell for shell in snapshot.shells if not self._shell_is_resolved_unlocked(shell))
+            return replace(snapshot, shells=shells)
+
     def _load_recovery_unlocked(self) -> RecoveryRecord | None:
         try:
             payload = self._read_json("recovery.json", maximum=MAX_RECOVERY_BYTES, kind="recovery")
@@ -187,6 +216,31 @@ class SnapshotStore:
             kind="recovery",
         )
 
+    def begin_attempt(self, attempt: RestoreAttempt) -> None:
+        """Persist uncertainty before invoking a launcher with external side effects."""
+        with self._transaction():
+            record = self._load_recovery_unlocked()
+            if record is None or record.workspace_id != attempt.workspace_id:
+                raise ValueError("restore attempt workspace does not match recovery workspace")
+            if any(previous.attempt_id == attempt.attempt_id for previous in record.attempts):
+                raise ValueError("restore attempt ID already exists")
+            available = {item.item_id for item in record.items} - set(record.completed_item_ids)
+            if attempt.outcomes or attempt.pending or not set(attempt.selected_item_ids) <= available:
+                raise ValueError("restore attempt does not select available items")
+            staged = replace(
+                attempt,
+                pending=True,
+                outcomes=tuple(
+                    Outcome(item_id, OutcomeKind.UNCERTAIN, "launch status uncertain")
+                    for item_id in attempt.selected_item_ids
+                ),
+            )
+            self._update_recovery_unlocked(
+                replace(record, attempts=(*record.attempts, staged)),
+                expected_workspace_id=record.workspace_id,
+                expected_generation=record.source_generation,
+            )
+
     def commit_outcomes(
         self,
         workspace_id: str,
@@ -207,7 +261,10 @@ class SnapshotStore:
             raise ValueError("no unresolved recovery workspace")
         if workspace_id != record.workspace_id or attempt.workspace_id != workspace_id:
             raise ValueError("restore attempt workspace does not match recovery workspace")
-        if any(existing.attempt_id == attempt.attempt_id for existing in record.attempts):
+        existing = next((entry for entry in record.attempts if entry.attempt_id == attempt.attempt_id), None)
+        if existing and (
+            not existing.pending or replace(existing, pending=False, outcomes=()) != attempt
+        ):
             raise ValueError("restore attempt ID already exists")
 
         item_ids = {item.item_id for item in record.items}
@@ -224,13 +281,19 @@ class SnapshotStore:
             raise ValueError("attempt outcomes do not match committed outcomes")
 
         committed_attempt = replace(attempt, outcomes=materialized)
+        if existing is not None:
+            attempts = tuple(
+                committed_attempt if entry.attempt_id == attempt.attempt_id else entry for entry in record.attempts
+            )
+        else:
+            attempts = (*record.attempts, committed_attempt)
         completed = list(record.completed_item_ids)
         for outcome in materialized:
             if outcome.kind in (OutcomeKind.SUCCESS, OutcomeKind.WARNING) and outcome.item_id not in completed:
                 completed.append(outcome.item_id)
         updated = replace(
             record,
-            attempts=(*record.attempts, committed_attempt),
+            attempts=attempts,
             completed_item_ids=tuple(completed),
         )
         self._update_recovery_unlocked(
@@ -263,6 +326,15 @@ class SnapshotStore:
             "disposition": disposition,
             "timestamp": time.time(),
         }
+        for item in record.items:
+            if not self._shell_is_resolved_unlocked(item.shell):
+                self._atomic_json_write(
+                    self._resolved_shell_name(item.shell),
+                    {"schema_version": SCHEMA_VERSION, "resolved": True},
+                    self._validate_resolved_shell,
+                    maximum=MAX_TOMBSTONE_BYTES,
+                    kind="resolved shell",
+                )
         self._atomic_json_write(
             tombstone_name,
             tombstone,

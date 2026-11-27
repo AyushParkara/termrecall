@@ -7,8 +7,12 @@ from pathlib import Path
 
 from termrecall.protocol import (
     MAX_RESPONSE_BYTES,
+    RestoreExecuteRequest,
+    RestoreOptionsRequest,
+    RestoreRetryRequest,
     ServiceRequest,
     ServiceResponse,
+    SnapshotRequest,
     decode_response,
     encode_request,
 )
@@ -32,6 +36,10 @@ class ServiceClient:
                 connection.settimeout(self.timeout)
                 connection.connect(str(self.socket_path))
                 connection.sendall(payload)
+                if isinstance(request, (RestoreExecuteRequest, RestoreRetryRequest)):
+                    connection.settimeout(max(self.timeout, 300.0))
+                elif isinstance(request, (RestoreOptionsRequest, SnapshotRequest)):
+                    connection.settimeout(max(self.timeout, 15.0))
                 raw = self._receive_response(connection)
         except (TimeoutError, socket.timeout) as exc:
             raise ServiceUnavailable("service request timed out") from exc

@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from termrecall import lifecycle
 from termrecall.installer_contract import (
     BeforeImage,
     ChooserOwnership,
@@ -292,7 +293,10 @@ def test_uninstall_action_and_plan_field_shapes() -> None:
 
 def _source_tree(tmp_path: Path) -> Path:
     source = tmp_path / "source"
-    ignored = shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc", "dist", "build", "*.egg-info", ".git")
+    ignored = shutil.ignore_patterns(
+        "__pycache__", ".pytest_cache", "*.pyc", "dist", "build", "*.egg-info",
+        ".git", ".venv", "internal-dev", "termrecall-main.zip",
+    )
     shutil.copytree(ROOT, source, ignore=ignored)
     for path in (source, *source.rglob("*")):
         path.chmod(path.stat().st_mode & ~0o022)
@@ -636,7 +640,23 @@ def _request_from(source: Path, paths: LifecyclePaths) -> SetupRequest:
 
 
 @pytest.fixture
-def transaction_case(tmp_path: Path):
+def wheel_install_for_transaction_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    def create_venv(generation: Path) -> None:
+        (generation / "venv" / "bin").mkdir(parents=True)
+
+    def install_wheel(generation: Path, wheel: Path | None, uid: int) -> None:
+        del wheel, uid
+        for name in ("termrecall", "termrecall-bridge", "termrecall-nonblock"):
+            exe = generation / "venv" / "bin" / name
+            exe.write_text("#!/bin/sh\nprintf 'usage: termrecall\\n'\n")
+            exe.chmod(0o755)
+
+    monkeypatch.setattr(lifecycle, "_create_generation_venv", create_venv)
+    monkeypatch.setattr(lifecycle, "_install_generation_wheel", install_wheel)
+
+
+@pytest.fixture
+def transaction_case(tmp_path: Path, wheel_install_for_transaction_tests: None):
     paths, _ = _make_roots(tmp_path)
     source = _source_tree(tmp_path)
     # fresh install: no prior install
@@ -690,7 +710,9 @@ def test_every_boundary_has_defined_status_and_state(transaction_case, point: Fa
         assert transaction_case.snapshot() == before
 
 
-def test_execute_setup_fresh_install_succeeds_without_failure(tmp_path: Path) -> None:
+def test_execute_setup_fresh_install_succeeds_without_failure(
+    tmp_path: Path, wheel_install_for_transaction_tests: None,
+) -> None:
     paths, _ = _make_roots(tmp_path)
     source = _source_tree(tmp_path)
     plan = _run_probe_plan(source, paths)

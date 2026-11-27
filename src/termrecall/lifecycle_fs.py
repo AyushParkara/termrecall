@@ -96,13 +96,14 @@ def _validate_canonical_abs(path: Path) -> None:
         raise UnsafeLifecyclePath("path must be a canonical absolute path")
 
 
-def _open_dir_chain(path: Path) -> tuple[int, NodeIdentity]:
+def _open_dir_chain(path: Path, *, create_uid: int | None = None) -> tuple[int, NodeIdentity]:
     """Open an absolute directory path descriptor-relatively from ``/``.
 
     Each component is opened with ``O_DIRECTORY | O_NOFOLLOW`` so a symlinked
     component is refused.  ``FileNotFoundError`` propagates so callers can
     treat a missing path as absent; other ``OSError`` values become
-    :class:`UnsafeLifecyclePath`.
+    :class:`UnsafeLifecyclePath`. With ``create_uid``, missing directories are
+    created at mode 0700 under validated parents owned by that user.
     """
     _validate_canonical_abs(path)
     parts = [part for part in path.parts[1:]]
@@ -111,8 +112,15 @@ def _open_dir_chain(path: Path) -> tuple[int, NodeIdentity]:
         try:
             child = os.open(part, _O_DIR, dir_fd=fd)
         except FileNotFoundError:
-            os.close(fd)
-            raise
+            try:
+                if create_uid is None:
+                    raise
+                _validate_parent_fd(fd, create_uid)
+                os.mkdir(part, 0o700, dir_fd=fd)
+                child = os.open(part, _O_DIR, dir_fd=fd)
+            except (UnsafeLifecyclePath, OSError):
+                os.close(fd)
+                raise
         except OSError as exc:
             os.close(fd)
             raise UnsafeLifecyclePath(f"unsafe path component {part!r}") from exc
@@ -158,6 +166,12 @@ def _validate_parent_fd(parent_fd: int, uid: int) -> None:
         raise UnsafeLifecyclePath("parent is owned by a foreign user")
     if st.st_mode & 0o022:
         raise UnsafeLifecyclePath("parent is group or other writable")
+
+
+def ensure_parent_directory(path: Path, uid: int) -> None:
+    """Create missing user-owned parent directories without following symlinks."""
+    fd, _ = _open_dir_chain(path.parent, create_uid=uid)
+    os.close(fd)
 
 
 # ---------------------------------------------------------------------------
@@ -418,11 +432,14 @@ def open_lock_infrastructure(plan: LockInfrastructurePlan, uid: int) -> tuple[in
         raise UnsafeLifecyclePath("lock must live directly inside the planned directory")
     if plan.directory_mode != 0o700 or plan.lock_mode != 0o600:
         raise UnsafeLifecyclePath("lock infrastructure modes must be 0700/0600")
-    dir_parent_fd, _ = _open_dir_chain(dir_path.parent)
+    dir_parent_fd, _ = _open_dir_chain(
+        dir_path.parent, create_uid=uid if plan.may_create_directory else None,
+    )
     dir_fd: int | None = None
     lock_fd: int | None = None
     try:
         if plan.may_create_directory:
+            _validate_parent_fd(dir_parent_fd, uid)
             try:
                 os.mkdir(dir_path.name, plan.directory_mode & 0o7777, dir_fd=dir_parent_fd)
             except FileExistsError:

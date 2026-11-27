@@ -155,6 +155,14 @@ def test_ineligible_shells_do_not_start_bridge(
     script: str,
 ) -> None:
     env, _ = hook_env
+    for variable in (
+        "GNOME_TERMINAL_SCREEN",
+        "KITTY_WINDOW_ID",
+        "GHOSTTY_RESOURCES_DIR",
+        "XFCE4_TERMINAL",
+        "KONSOLE_DBUS_SERVICE",
+    ):
+        env[variable] = ""
     env.update(environment)
     result = run_bash(script.replace("HOOK", str(bash_hook)), env)
     assert result.stdout.strip() == "unset", (result.stdout, result.stderr)

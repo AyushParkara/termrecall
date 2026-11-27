@@ -647,6 +647,26 @@ def test_commit_outcomes_validates_and_durably_merges_attempt(tmp_path: Path) ->
     store.close()
 
 
+def test_interrupted_launch_remains_uncertain_until_outcome_commit(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    attempt = RestoreAttempt("attempt-a", "workspace-a", ("item-a",), (), ())
+    with SnapshotStore(state) as store:
+        store.write_recovery(recovery())
+        store.begin_attempt(attempt)
+
+    with SnapshotStore(state) as store:
+        interrupted = store.load_recovery()
+        assert interrupted is not None
+        assert interrupted.completed_item_ids == ()
+        assert len(interrupted.attempts) == 1
+        assert interrupted.attempts[0].pending
+        assert interrupted.attempts[0].outcomes[0].kind is OutcomeKind.UNCERTAIN
+        confirmed = store.commit_outcomes("workspace-a", attempt, (Outcome("item-a", OutcomeKind.SUCCESS, "tab opened"),))
+        assert len(confirmed.attempts) == 1
+        assert not confirmed.attempts[0].pending
+        assert confirmed.completed_item_ids == ("item-a",)
+
+
 def test_same_instance_concurrent_outcome_commits_preserve_both_attempts(tmp_path: Path) -> None:
     store = SnapshotStore(tmp_path / "state")
     store.write_recovery(recovery(two_items=True))
@@ -967,6 +987,18 @@ def test_existing_terminal_tombstone_prevents_stale_recovery_resurrection(tmp_pa
     assert store.load_recovery() is None
     assert not (tmp_path / "state" / "recovery.json").exists()
     store.close()
+
+
+def test_resolved_shell_stays_consumed_when_new_capture_creates_another_generation(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    old = recovery().items[0].shell
+    new = replace(old, shell_id="shell-new", identity=replace(old.identity, pid=old.identity.pid + 1))
+    with SnapshotStore(state) as store:
+        store.write_recovery(recovery())
+        store.complete_or_discard("workspace-a", discard=True)
+
+    with SnapshotStore(state) as store:
+        assert store.unresolved_snapshot(Snapshot(1, 5, 14.0, (old, new))).shells == (new,)
 
 
 def test_stale_recovery_cleanup_fsyncs_and_retries_after_unlink_failure(

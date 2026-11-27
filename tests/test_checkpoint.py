@@ -142,6 +142,16 @@ async def stop_manager(stop: asyncio.Event, task: asyncio.Task[None], clock: Fak
 
 
 @pytest.mark.asyncio
+async def test_existing_durable_generation_needs_no_rewrite(fake_clock, snapshot_supplier):
+    store = RecordingStore()
+    manager = CheckpointManager(store, snapshot_supplier, fake_clock.now, fake_clock.sleep,
+                                durable_generation=7)
+    assert (await manager.flush()).durable_generation == 7
+    assert manager.status.dirty_generation == 7
+    assert store.writes == []
+
+
+@pytest.mark.asyncio
 async def test_dirty_mark_between_schedule_check_and_wait_is_not_lost(
     fake_clock, snapshot_supplier
 ) -> None:

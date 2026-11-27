@@ -1,54 +1,63 @@
 # TermRecall
 
-TermRecall safely captures supported GNOME Terminal Bash sessions and offers recoverable tabs after same-boot loss, logout, or reboot. V1 targets Linux Mint 22.3 Cinnamon, GNOME Terminal, Bash, and Python 3.12.
+Find an older coding conversation, or reopen the terminal tabs from your last workspace. TermRecall runs in GNOME Terminal on Linux Mint 22.3 Cinnamon with Bash and Python 3.12.
 
-## Safety and scope
+## Find and reopen your work
 
-Restoration is reconstruction, not process-memory continuation. TermRecall can restore captured terminal items through the background server, or discover historical agent sessions directly from tool stores without a server. Agent sessions are resumed through their native resume command when detected; ordinary commands are never automatically replayed without approval. Explicit Bash `exit` sessions are excluded; ambiguous GUI/signal/EOF loss remains eligible.
+Run `termrecall restore`, then combine a tool, date, folder, or recognizable text in one search. Select the rows you want and review the exact conversations and directories before opening them in a new GNOME Terminal window.
 
-V1 does not restore scrollback, panes, window geometry, process memory, SSH sessions, arbitrary environments, other shells/terminals, tmux/Zellij, Windows, or macOS. GNOME Terminal, XFCE4 Terminal, Konsole, and Kitty can group selected restores into one window; Ghostty opens separate windows because its CLI has no verified multi-tab launch interface.
+```text
+Search or select > pi yesterday api_scraping
+Search or select > 1,2
+```
+
+Saved history reads local tool stores and works with the commands-only installation. With Bash capture enabled, the picker also offers the last captured workspace, including idle shells. The optional Pi extension records the exact conversation open in each Pi tab. When a captured tab has no verified conversation, choose one from history or open its directory. An ordinary command requires a separate restart approval. Typing `exit` in Bash removes that tab from recovery.
+
+| Tool | Saved conversations | Captured workspace |
+| --- | --- | --- |
+| Pi | Resume an exact conversation | Automatic exact ID with the Pi extension |
+| Codex | Resume an active conversation. Archived entries can require unarchiving. | Choose a saved conversation or open the directory |
+| OpenCode | Reopen by session ID | Choose a saved conversation or open the directory |
+| Claude Code | Reopen by session ID from the recorded directory. Automatic exact capture is not available. | Choose a saved conversation or open the directory |
+| Hermes | Reopen by ID in default and named profiles. Interactive resume requires a working Hermes gateway. | Choose a saved conversation or open the directory |
+
+The release scope is conversation and directory recovery in the supported Mint desktop. Panes, scrollback, window geometry, and live process state are outside that scope.
 
 ## Install for one user
 
-From a verified source checkout, run the per-user POSIX bootstrap. It refuses root/sudo, checks `python3.12` with `venv`, a C11 compiler (`cc`), and Bash, then plans, builds, stages, and activates an isolated delegate without root privileges or system-wide install:
+Run the bootstrap from a verified source checkout as your regular user. The commands-only install is enough to browse your saved conversations.
 
 ```bash
-./install.sh --full
+./install.sh --commands-only
+termrecall restore
 ```
 
-`--full` enables Bash, autostart, and chooser. Use `--no-autostart`, `--commands-only`, or `--upgrade`, or pass `--bash|--autostart|--chooser enable|disable|preserve`. Add `--dry-run` to render the plan with zero writes. Interactive mode (no mode flag) prompts for the three integration states. See [docs/INSTALL.md](docs/INSTALL.md) for prerequisites, modes, and the safety model. Do not install with root privileges.
+`./install.sh --full` enables Bash capture, Cinnamon autostart, and the login chooser. Add `--dry-run` to preview either mode. If the installer reports a group-writable checkout, a missing `uv`, or a missing offline `setuptools>=77`, it prints the exact fix. [Installation requirements, private-copy staging, offline builds, and the optional Pi extension](docs/INSTALL.md)
 
 After installation:
 
 ```bash
 termrecall status
-termrecall snapshot
 termrecall list
-termrecall sessions --tool pi --cwd /path/to/project --limit 50
-termrecall restore
-termrecall restore --backend timestamp
 termrecall restore --backend capture
-termrecall discard WORKSPACE_ID
+termrecall restore --backend timestamp
+termrecall sessions --tool pi --cwd /path/to/project --limit 50
 termrecall doctor
-termrecall chooser enable
 ```
 
 Installed integrations can be reconfigured without reinstalling:
 
 ```bash
 termrecall setup --bash enable --autostart disable --chooser preserve
-termrecall autostart enable|disable
 termrecall uninstall --yes                     # removes app + Bash + autostart; keeps chooser/state
 termrecall uninstall --yes --purge-state        # also quarantines and deletes recovery state
 ```
-
-The Bash hook is packaged at `termrecall/data/bash/termrecall.bash`; source it only from interactive Bash configuration. The Cinnamon autostart desktop file is packaged at `termrecall/data/xdg/termrecall.desktop` and starts one login coordinator. The background server is optional: `termrecall restore --backend timestamp` reads historical tool sessions directly and needs no daemon.
 
 ## Development and release checks
 
 ```bash
 python3.12 -m venv .venv
-.venv/bin/pip install -e '.[test]'
+.venv/bin/pip install '.[test]'
 .venv/bin/python -m pytest -q -m 'not desktop'
 .venv/bin/python -m compileall -q src tests
 ```

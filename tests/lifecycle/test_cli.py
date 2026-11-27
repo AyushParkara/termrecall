@@ -69,7 +69,7 @@ def _source_tree(tmp_path: Path) -> Path:
     source = tmp_path / "source"
     ignored = shutil.ignore_patterns(
         "__pycache__", ".pytest_cache", "*.pyc", "dist", "build", "*.egg-info",
-        ".git", ".worktrees",
+        ".git", ".worktrees", ".venv", "internal-dev", "termrecall-main.zip",
     )
     shutil.copytree(ROOT, source, ignore=ignored)
     for path in (source, *source.rglob("*")):
@@ -314,6 +314,27 @@ def test_run_integration_setup_applies_bash_disable_and_rewrites_manifest(tmp_pa
     assert code == int(LifecycleExit.OK)
     manifest = manifest_from_bytes(paths.manifest.read_bytes(), paths, UID)
     assert manifest.bash_enabled is False
+
+
+def test_run_integration_setup_tracks_the_bash_hook_it_installs(tmp_path, monkeypatch) -> None:
+    from termrecall.installer_contract import manifest_from_bytes
+
+    paths, _ = _make_roots(tmp_path)
+    _install_prior(paths, bash=False)
+    monkeypatch.setattr(installer, "_lifecycle_paths", lambda: paths)
+    paths.bashrc.write_bytes(b"# user configuration\n")
+    for state in (DesiredState.ENABLE, DesiredState.DISABLE):
+        request = IntegrationSetupRequest(
+            dry_run=False, bash=state, autostart=DesiredState.PRESERVE, chooser=DesiredState.PRESERVE,
+        )
+        code, _, _ = _run_setup(_env_for(paths), request)
+        assert code == int(LifecycleExit.OK)
+        manifest = manifest_from_bytes(paths.manifest.read_bytes(), paths, UID)
+        expected = state is DesiredState.ENABLE
+        assert manifest.bash_enabled is expected
+        assert paths.bash_integration.exists() is expected
+        assert any(obj.path == str(paths.bash_integration) for obj in manifest.owned) is expected
+    assert paths.bashrc.read_bytes() == b"# user configuration\n"
 
 
 def test_run_integration_setup_preserve_only_is_idempotent(tmp_path, monkeypatch) -> None:
@@ -647,8 +668,16 @@ def test_installer_bootstrap_payload_overflow_refused_and_descriptors_closed(tmp
 
 
 def test_installer_bootstrap_fresh_install_succeeds(tmp_path) -> None:
-    paths, _ = _make_roots(tmp_path)
+    home = tmp_path / "fresh home"
+    home.mkdir(mode=0o700)
+    paths = resolve_lifecycle_paths({}, home)
     source = _source_tree(tmp_path)
+    wheelhouse = tmp_path / "wheelhouse"
+    subprocess.run(
+        ["uv", "build", "--wheel", "--out-dir", str(wheelhouse), str(source)],
+        check=True, capture_output=True, timeout=60,
+    )
+    wheel, = wheelhouse.glob("*.whl")
     plan_raw = _run_source_plan(source, paths)
     request = _canonical_request(source, paths)
     plan = plan_from_bytes(plan_raw, request)
@@ -661,7 +690,7 @@ def test_installer_bootstrap_fresh_install_succeeds(tmp_path) -> None:
     try:
         code = installer.installer_bootstrap([
             "--request-fd", str(request_r), "--plan-fd", str(plan_r),
-            "--expected-digest", digest, "--wheel", str(source / "dummy.whl"),
+            "--expected-digest", digest, "--wheel", str(wheel),
         ])
     finally:
         for fd in (request_r, plan_r):
@@ -675,6 +704,14 @@ def test_installer_bootstrap_fresh_install_succeeds(tmp_path) -> None:
     assert paths.manifest.exists()
     for link in paths.command_links:
         assert link.exists()
+    assert paths.bash_integration.read_bytes() == (source / "src/termrecall/data/bash/termrecall.bash").read_bytes()
+    command = paths.bin_root / "termrecall"
+    runtime_env = {"HOME": str(paths.home), "PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"}
+    assert "usage: termrecall" in subprocess.check_output(
+        [str(command), "--help"], env=runtime_env, text=True, timeout=10,
+    )
+    extension = subprocess.check_output([str(command), "pi-extension-path"], env=runtime_env, text=True, timeout=10)
+    assert Path(extension.strip()).is_file()
 
 
 def test_installer_bootstrap_not_exposed_via_public_cli_help(tmp_path) -> None:

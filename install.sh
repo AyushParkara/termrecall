@@ -30,6 +30,7 @@ LAUNCH_FLAGS="${LAUNCH_FLAGS--P}"
 CLEANUP_HELPER="${CLEANUP_HELPER:-}"
 
 # Resolved later by parse_args / resolve_roots.
+ORIGINAL_ARGS=""
 MODE=""
 BASH_STATE=""
 AUTOSTART_STATE=""
@@ -174,6 +175,41 @@ require_prerequisites() {
 }
 
 # ---------------------------------------------------------------------------
+# source permission preflight (courtesy message only; installer_probe.py stays
+# the authoritative check and is never relaxed)
+# ---------------------------------------------------------------------------
+
+# Single-quote a value for display in a copy/paste command.
+shell_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+preflight_source_permissions() {
+    [ "${TR_SKIP_SOURCE_PERMCHECK:-0}" = 1 ] && return
+    # Same objects the probe verifies: root, probe, required manifest files.
+    for object in "" installer_probe.py src pyproject.toml setup.py MANIFEST.in \
+        native/termrecall-nonblock.c src/termrecall/installer_probe.py \
+        src/termrecall/installer_contract.py; do
+        path="$SOURCE_ROOT${object:+/$object}"
+        [ -e "$path" ] || continue
+        [ -L "$path" ] && continue
+        if [ -n "$(find "$path" -maxdepth 0 -perm /022 2>/dev/null)" ]; then
+            offender="$path"
+            quoted_source=$(shell_quote "$SOURCE_ROOT")
+            {
+                printf 'install.sh: refused: %s is writable by group or others.\n' "$offender"
+                printf '  The installer only runs from a source tree that only you can write.\n'
+                printf '  Nothing was changed. Stage a private copy and run the installer from it:\n\n'
+                printf '    umask 077 && mkdir -p "$HOME/.cache" && dest=$(mktemp -d "$HOME/.cache/termrecall-src.XXXXXX") && \\\n'
+                printf '      cp -R --no-preserve=mode,ownership -- %s/. "$dest" && \\\n' "$quoted_source"
+                printf '      chmod -R go-w "$dest" && cd "$dest" && ./install.sh%s\n\n' "${ORIGINAL_ARGS:+ $ORIGINAL_ARGS}"
+            } >&2
+            exit 3
+        fi
+    done
+}
+
+# ---------------------------------------------------------------------------
 # root resolution
 # ---------------------------------------------------------------------------
 
@@ -182,6 +218,7 @@ resolve_roots() {
     SOURCE_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
     [ -f "$SOURCE_ROOT/installer_probe.py" ] || die 3 "refused: source root missing installer_probe.py"
     [ -f "$SOURCE_ROOT/cleanup_private_tree.py" ] || die 3 "refused: source root missing cleanup_private_tree.py"
+    preflight_source_permissions
     HOME_ROOT="${TR_HOME_ROOT:-$HOME}"
     [ -n "$HOME_ROOT" ] || die 3 "refused: HOME is not set"
     HOME_ROOT=$(cd -- "$HOME_ROOT" 2>/dev/null && pwd -P) || die 3 "refused: HOME is not a directory"
@@ -295,9 +332,49 @@ record_build_root_identity() {
     BUILD_UID=$(id -u)
 }
 
+build_parent() {
+    # Cleanup attests that the build root's parent belongs to this user.
+    uid=$(id -u)
+    for candidate in "${TMPDIR:-}" "${XDG_RUNTIME_DIR:-}" "$HOME_ROOT"; do
+        [ -n "$candidate" ] || continue
+        directory=$(CDPATH= cd -- "$candidate" 2>/dev/null && pwd -P) || continue
+        owner=$(stat -c '%u' -- "$directory" 2>/dev/null || stat -f '%u' -- "$directory" 2>/dev/null) || continue
+        [ "$owner" = "$uid" ] || continue
+        printf '%s\n' "$directory"
+        return 0
+    done
+    return 1
+}
+
+preflight_build_tools() {
+    # Only the default offline uv frontend needs these; a caller-supplied
+    # BUILD_FRONTEND is trusted to bring its own tooling.
+    [ -n "${BUILD_FRONTEND:-}" ] && return
+    if ! command -v uv >/dev/null 2>&1; then
+        {
+            printf 'install.sh: refused: uv is not installed (needed to build the wheel).\n'
+            printf '  Install it for your user, make sure ~/.local/bin is on PATH, then re-run:\n\n'
+            printf '    pipx install uv\n\n'
+            printf '  (no pipx? sudo apt install pipx, or see https://docs.astral.sh/uv/getting-started/installation/)\n'
+        } >&2
+        exit 3
+    fi
+    if ! printf 'setuptools>=77\n' | uv pip compile --offline --no-progress -q - >/dev/null 2>&1; then
+        {
+            printf 'install.sh: refused: setuptools>=77 is not available offline (the wheel build never uses the network).\n'
+            printf '  Fix, once, while online (fills the uv cache), then re-run install.sh:\n\n'
+            printf '    uv run --no-project --python 3.12 --with %s python -c pass\n\n' "'setuptools>=77'"
+            printf '  Or provide a verified setuptools wheel directory and point uv at it:\n\n'
+            printf '    UV_FIND_LINKS=/absolute/path/to/wheels ./install.sh%s\n' "${ORIGINAL_ARGS:+ $ORIGINAL_ARGS}"
+        } >&2
+        exit 3
+    fi
+}
+
 build_artifacts() {
     # One private 0700 external build root; isolated build venv; local wheel only.
-    BUILD_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/termrecall-build.XXXXXX") || \
+    build_directory=$(build_parent) || die 3 "refused: no user-owned build directory"
+    BUILD_ROOT=$(mktemp -d "$build_directory/termrecall-build.XXXXXX") || \
         die 3 "refused: cannot create build root"
     chmod 0700 "$BUILD_ROOT"
     record_build_root_identity
@@ -308,11 +385,14 @@ build_artifacts() {
         DELEGATE_PYTHON="${DELEGATE_PYTHON:-$PYTHON}"
         return
     fi
-    # Build sdist then wheel into private paths with no index/cache/source output.
-    : "${BUILD_FRONTEND:=uv build --wheel --no-progress}"
+    preflight_build_tools
+    # Build the wheel without network access in the default frontend.
+    : "${BUILD_FRONTEND:=uv build --wheel --offline --no-progress}"
     # shellcheck disable=SC2086
-    $BUILD_FRONTEND --out-dir "$BUILD_ROOT/wheelhouse" "$SOURCE_ROOT" \
-        >/dev/null 2>&1 || die 3 "refused: wheel build failed"
+    build_log=$($BUILD_FRONTEND --out-dir "$BUILD_ROOT/wheelhouse" "$SOURCE_ROOT" 2>&1) || {
+        printf '%s\n' "$build_log" | tail -n 15 >&2
+        die 3 "refused: wheel build failed (last build output above). Check uv and the local setuptools>=77 build dependency; see docs/INSTALL.md."
+    }
     WHEEL=$(cd "$BUILD_ROOT/wheelhouse" && ls *.whl 2>/dev/null | head -n 1)
     [ -n "$WHEEL" ] || die 3 "refused: no wheel produced"
     WHEEL="$BUILD_ROOT/wheelhouse/$WHEEL"
@@ -380,12 +460,13 @@ forward_signal() {
 }
 
 on_exit() {
+    entry_status=$?
     # Guard from being run twice during status selection.
     [ "$IN_FINISH" -eq 1 ] && return 0
     IN_FINISH=1
     cleanup_build_root
     status=0
-    finish_with_status "$RECORDED_CHILD_STATUS" "$RECORDED_CLEANUP_STATUS"
+    finish_with_status "${RECORDED_CHILD_STATUS:-$entry_status}" "$RECORDED_CLEANUP_STATUS"
     status=$?
     exit "$status"
 }
@@ -406,6 +487,7 @@ install_traps() {
 # ---------------------------------------------------------------------------
 
 main() {
+    ORIGINAL_ARGS="$*"
     parse_args "$@"
     validate_combination
     refuse_privilege

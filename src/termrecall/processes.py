@@ -30,10 +30,66 @@ class ProcessProbe:
     diagnostic: str | None = None
 
 
-def read_process_start_time(
+@dataclass(frozen=True, slots=True)
+class ProcessStat:
+    parent: int
+    group: int
+    session: int
+    tty: int
+    foreground: int
+    start: int
+
+
+def read_process_start_time(pid: int, proc_root: Path = Path("/proc")) -> int:
+    return _read_process_stat(pid, proc_root).start
+
+
+def shell_child_matches(
+    peer_pid: int, shell: ProcessIdentity, boot_id: str, *,
+    foreground: bool = False, proc_root: Path = Path("/proc"),
+) -> bool:
+    """Check an exec'd bridge or a direct foreground agent against live Bash."""
+    if boot_id != shell.boot_id:
+        return False
+    try:
+        child = _read_process_stat(peer_pid, proc_root)
+        parent = _read_process_stat(shell.pid, proc_root)
+        if child != _read_process_stat(peer_pid, proc_root):
+            return False
+    except (OSError, ProcessInspectionError):
+        return False
+    if child.parent != shell.pid or shell.start_time != parent.start:
+        return False
+    if not foreground:
+        return True
+    if not (
+        child.tty != 0 and child.tty == parent.tty and child.session == parent.session
+        and child.group == peer_pid == child.foreground == parent.foreground
+        and parent.group != child.group
+    ):
+        return False
+    # Bash's DEBUG trap may record only the first simple command of a pipeline.
+    # Restrict exact capture to a single foreground job member parented by Bash.
+    try:
+        children = proc_root / str(shell.pid) / "task" / str(shell.pid) / "children"
+        with children.open("rb") as stream:
+            raw = stream.read(4097)
+        siblings = raw.split()
+        if len(raw) > 4096 or len(siblings) > 128 or str(peer_pid).encode() not in siblings:
+            return False
+        for token in siblings:
+            pid = int(token)
+            if pid != peer_pid and _read_process_stat(pid, proc_root).group == child.group:
+                return False
+        return parent == _read_process_stat(shell.pid, proc_root) and child == _read_process_stat(peer_pid, proc_root)
+    except (OSError, ValueError, ProcessInspectionError):
+        return False
+
+
+def _read_process_stat(
     pid: int, proc_root: Path = Path("/proc")
-) -> int:
-    """Read Linux stat field 22 through a no-follow, directory-anchored path."""
+) -> ProcessStat:
+    """Read Linux stat metadata through a no-follow, directory-anchored path."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         raise ProcessInspectionError("process PID must be a positive integer")
 
@@ -118,7 +174,7 @@ def current_identity(
     )
 
 
-def _parse_process_stat(pid: int, data: bytes) -> int:
+def _parse_process_stat(pid: int, data: bytes) -> ProcessStat:
     try:
         text = data.decode("ascii")
     except UnicodeDecodeError as exc:
@@ -143,9 +199,10 @@ def _parse_process_stat(pid: int, data: bytes) -> int:
     if len(suffix) <= 19:
         raise ProcessInspectionError("process stat is truncated")
     try:
-        start_time = int(suffix[19])
+        fields = [int(suffix[index]) for index in (1, 2, 3, 4, 5, 19)]
+        start_time = fields[-1]
     except ValueError as exc:
         raise ProcessInspectionError("process stat has an invalid start time") from exc
     if start_time < 0:
         raise ProcessInspectionError("process stat has a negative start time")
-    return start_time
+    return ProcessStat(*fields)

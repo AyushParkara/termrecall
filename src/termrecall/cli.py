@@ -15,16 +15,18 @@ import time
 import secrets
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import redirect_stderr, suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import TextIO
 
 from termrecall.client import ServiceClient, ServiceUnavailable
-from termrecall.adapters.resume import build_resume_argv, find_resume_adapter
-from termrecall.backends import Backend, candidates_from_timestamp, relative_time, resolve_candidates
+from termrecall.backends import RestoreCandidate, candidates_from_timestamp, relative_time
 from termrecall.classifier import _parse_one_simple_command
-from termrecall.sessions import find_sessions_for_cwd
+from termrecall.model import OutcomeKind, RestorationLevel
+from termrecall.sessions import clean_preview
 from termrecall.paths import XDGPaths, resolve_paths
 from termrecall.protocol import (
+    MAX_ITEMS,
     DiscardRequest,
     DiscardResponse,
     ErrorCode,
@@ -33,6 +35,9 @@ from termrecall.protocol import (
     RestoreExecuteRequest,
     RestoreListRequest,
     RestoreListResponse,
+    RestoreOptionView,
+    RestoreOptionsRequest,
+    RestoreOptionsResponse,
     RestoreResultResponse,
     RestoreRetryRequest,
     SnapshotRequest,
@@ -68,6 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     commands.add_parser("status", help="show service and durability status")
     commands.add_parser("snapshot", help="synchronously save current state")
+    commands.add_parser("pi-extension-path", help="print the installed Pi capture extension path")
     commands.add_parser("list", help="list recoverable terminal items")
     restore = commands.add_parser("restore", help="restore selected terminal items")
     selection = restore.add_mutually_exclusive_group()
@@ -113,6 +119,14 @@ def _paths() -> XDGPaths:
 
 def _service_client() -> ServiceClient:
     return ServiceClient(_paths().runtime_dir / "service.sock")
+
+
+def _capture_socket_available() -> bool:
+    try:
+        metadata = (_paths().runtime_dir / "service.sock").lstat()
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.getuid()
 
 
 def _safe_value(value: object) -> str:
@@ -215,7 +229,15 @@ def _show_item(item: RecoveryItemView, stdout: TextIO) -> None:
     print(f"    directory: {item.directory}", file=stdout)
     if item.directory_warning is not None:
         print(f"    directory warning: {_safe_value(item.directory_warning)}", file=stdout)
-    if item.replay_display is not None:
+    if item.launch_uncertain:
+        print(f"    {_uncertain_launch_hint(item)}", file=stdout)
+    if item.agent_tool:
+        print(f"    agent: {item.agent_tool}", file=stdout)
+        if item.bound_session_id:
+            print(f"    captured conversation: {item.bound_session_id}", file=stdout)
+        else:
+            print("    choose a saved conversation or open the directory only", file=stdout)
+    elif item.replay_display is not None:
         # The server pre-resolves resume_command/summary/session_count (single
         # source of truth).  An empty resume_command means this is a plain
         # replayable command, not a resume-capable tool.
@@ -240,6 +262,39 @@ def _show_item(item: RecoveryItemView, stdout: TextIO) -> None:
         print("    warning: only the terminal and directory can be restored", file=stdout)
 
 
+def _fetch_workspace(client: ServiceClient, request: RestoreListRequest | None = None) -> object:
+    request = request or RestoreListRequest()
+    first = client.request(request)
+    if not isinstance(first, RestoreListResponse) or first.next_offset is None:
+        return first
+    items = list(first.items)
+    item_ids = {item.item_id for item in items}
+    page = first
+    while page.next_offset is not None:
+        if first.workspace_id is None or first.roster_token is None or page.next_offset != len(items):
+            raise ServiceUnavailable("service returned an invalid recovery page")
+        page = client.request(RestoreListRequest(
+            first.workspace_id, request.attempt_id, page.next_offset, first.roster_token,
+        ))
+        if isinstance(page, ErrorResponse):
+            return page
+        if not isinstance(page, RestoreListResponse):
+            raise ServiceUnavailable("service returned an invalid recovery page")
+        if (page.workspace_id, page.roster_token, page.captured_at) != (first.workspace_id, first.roster_token, first.captured_at):
+            raise ServiceUnavailable("captured workspace changed while it was being listed")
+        page_ids = {item.item_id for item in page.items}
+        if not page_ids or item_ids & page_ids or len(items) + len(page.items) > MAX_ITEMS:
+            raise ServiceUnavailable("service returned an invalid recovery page")
+        items.extend(page.items)
+        item_ids.update(page_ids)
+    return replace(first, items=tuple(items), next_offset=None, roster_token=None)
+
+
+def _show_capture_age(response: RestoreListResponse, stdout: TextIO) -> None:
+    if response.captured_at:
+        print(f"Last capture {relative_time(response.captured_at)} ({response.captured_at})", file=stdout)
+
+
 def _list_response(
     client: ServiceClient,
     stdout: TextIO,
@@ -248,7 +303,13 @@ def _list_response(
     display: bool,
     request: RestoreListRequest | None = None,
 ) -> RestoreListResponse | None:
-    response = _request(client, request or RestoreListRequest(), stderr)
+    try:
+        response = _fetch_workspace(client, request)
+    except (ServiceUnavailable, ValueError) as exc:
+        print(f"error: {exc}", file=stderr)
+        return None
+    if isinstance(response, ErrorResponse):
+        _print_error(response, stderr)
     if not isinstance(response, RestoreListResponse):
         return None
     if response.workspace_id is None:
@@ -257,6 +318,7 @@ def _list_response(
         return response
     if display:
         print(f"workspace: {response.workspace_id}", file=stdout)
+        _show_capture_age(response, stdout)
         for item in response.items:
             _show_item(item, stdout)
         for diagnostic in response.diagnostics:
@@ -272,218 +334,233 @@ def _readline(stdin: TextIO) -> str | None:
     return None if value == "" else value.rstrip("\r\n")
 
 
+def _uncertain_launch_hint(item: RecoveryItemView) -> str:
+    if item.uncertain_attempt_id:
+        return f"Prior launch unconfirmed. Check existing tabs, then run termrecall restore --retry {item.uncertain_attempt_id}."
+    return "Prior launch unconfirmed. Check existing tabs before retrying the restore attempt."
+
+
 def _select_items(items: Sequence[RecoveryItemView], stdin: TextIO, stdout: TextIO) -> tuple[str, ...] | None:
+    from termrecall.smart_restore import selection_numbers
+
     for index, item in enumerate(items, 1):
         print(f"{index}: {item.item_id} — {item.directory} [{item.level.value.upper()}]", file=stdout)
-    print("Select item numbers (comma-separated), or press Enter to cancel: ", end="", file=stdout)
+        if item.launch_uncertain:
+            print(f"    {_uncertain_launch_hint(item)}", file=stdout)
+    print("Select item numbers (1,2,5), or press Enter to cancel: ", end="", file=stdout, flush=True)
     answer = _readline(stdin)
     if answer is None or not answer.strip():
         return None
-    try:
-        indices = tuple(int(part.strip()) for part in answer.split(","))
-    except ValueError:
-        return None
-    if not indices or len(indices) != len(set(indices)) or any(index < 1 or index > len(items) for index in indices):
+    indices = selection_numbers(answer, len(items))
+    if indices is None:
         return None
     return tuple(items[index - 1].item_id for index in indices)
 
 
 def _requires_interactive_approval(
-    items: Sequence[RecoveryItemView], selected: set[str]
+    items: Sequence[RecoveryItemView],
 ) -> bool:
     return any(
-        item.item_id in selected
-        and item.replay_eligible
-        and item.replay_display is not None
+        item.agent_tool or (item.replay_eligible and item.replay_display is not None)
         for item in items
     )
 
 
-def _pick_session(matches: list, stdin: TextIO, stdout: TextIO) -> object | None:
-    """Shared multi-session picker used by both the capture and timestamp paths.
-
-    Shows all matching sessions for a cwd (relative time + summary), lets the
-    user pick one (Enter = most-recent, 0 = skip), and returns the chosen
-    SessionRecord, or None to skip.  Eliminates the duplicated picker logic.
-    """
-    if len(matches) <= 1:
-        return matches[0] if matches else None
-    print(f"  {len(matches)} sessions found:", file=stdout)
-    for idx, m in enumerate(matches, 1):
-        label = getattr(m, "summary", "") or getattr(m, "title", "") or getattr(m, "session_id", "")
-        ago = relative_time(getattr(m, "last_activity", ""))
-        span = f"{getattr(m,'first_activity','')[:10]}..{getattr(m,'last_activity','')[:10]}" if getattr(m, "first_activity", "") else ago
-        print(f"    {idx}: {label[:60]}  [{getattr(m,'tool','')}]  {span}", file=stdout)
-    print(f"  Resume session number (1-{len(matches)}, Enter=most-recent, 0=skip): ", end="", file=stdout)
+def _capture_action_choice(prompt: str, stdin: TextIO, stdout: TextIO) -> bool | None:
+    print(f"{prompt} [y/N, q cancels batch] ", end="", file=stdout, flush=True)
     answer = _readline(stdin)
-    if answer is None:
+    if answer is None or answer.strip().casefold() in {"q", "quit", "cancel"}:
         return None
-    if answer.strip() == "0":
-        return None
-    if answer.strip() == "":
-        return matches[0]
-    try:
-        return matches[int(answer.strip()) - 1]
-    except (ValueError, IndexError):
-        return None
-
-
-def _approvals(items: Sequence[RecoveryItemView], selected: set[str], stdin: TextIO, stdout: TextIO, *, directory_only: bool) -> tuple[str, ...]:
-    if directory_only:
-        return ()
-    approved: list[str] = []
-    for item in items:
-        if item.item_id not in selected or not item.replay_eligible or item.replay_display is None:
-            continue
-        resume_command, summary, session_count, tool = _resume_display_for_item(item)
-        # Server-authoritative: a non-empty resume_command means this item is a
-        # resume-capable tool (no client-side probe needed).
-        is_resume = bool(item.resume_command)
-        if is_resume:
-            print(f"Restore item {item.item_id}:", file=stdout)
-            print(f"  command: {resume_command}", file=stdout)
-            # If multiple sessions match this cwd, offer a picker so the user
-            # can choose which historical session to resume.
-            # Filter by tool so the picker count matches the server-side
-            # count (which counts only this tool sessions in the cwd).
-            tool_name = resume_command.split(" ", 1)[0] if resume_command else ""
-            matches = [m for m in find_sessions_for_cwd(str(item.directory)) if m.tool == tool_name] if session_count > 1 else []
-            if len(matches) > 1:
-                chosen = _pick_session(matches, stdin, stdout)
-                if chosen is not None:
-                    match = find_resume_adapter(tool)
-                    resume_command = " ".join(build_resume_argv(match, chosen.session_id))
-                    print(f"  resuming: {resume_command}", file=stdout)
-                else:
-                    continue  # user typed 0 to skip
-            elif summary:
-                print(f"  session: {summary}", file=stdout)
-            print(f"Resume this session? [Y/n] ", end="", file=stdout)
-        else:
-            print(f"Stored command for {item.item_id}: {resume_command or _safe_value(item.replay_display)}", file=stdout)
-            print(f"Run this command in restored item {item.item_id}? [y/N] ", end="", file=stdout)
-        answer = _readline(stdin)
-        default_yes = is_resume  # resume defaults to yes (sensible); replay defaults to no
-        if answer is None:
-            continue
-        ok = answer.strip().casefold() in {"y", "yes"} or (default_yes and answer.strip() == "")
-        if ok:
-            approved.append(item.item_id)
-    return tuple(approved)
+    return answer.strip().casefold() in {"y", "yes"}
 
 
 def _show_result(response: RestoreResultResponse, stdout: TextIO) -> int:
     print(f"restore attempt: {response.attempt_id}", file=stdout)
+    if response.summary is not None:
+        summary = response.summary
+        print(
+            f"Restore outcomes: {summary.success} opened, {summary.warning} with warnings, "
+            f"{summary.skip} skipped, {summary.failure} failed, {summary.uncertain} unconfirmed.",
+            file=stdout,
+        )
+        if summary.remaining:
+            print(f"{summary.remaining} recovery items remain. Run termrecall list to inspect them.", file=stdout)
+            if summary.uncertain:
+                print(f"Check existing tabs before retrying with termrecall restore --retry {response.attempt_id}.", file=stdout)
+            elif summary.skip or summary.failure:
+                print(f"Retry this attempt with termrecall restore --retry {response.attempt_id}.", file=stdout)
+            return EXIT_WARNING
     for outcome in response.outcomes:
         print(f"  {outcome.item_id}: {outcome.kind.value} ({_safe_value(outcome.message)})", file=stdout)
     if response.remaining_item_ids:
-        print(f"remaining retryable items: {', '.join(response.remaining_item_ids)}", file=stdout)
+        remaining = len(response.remaining_item_ids)
+        noun = "item remains" if remaining == 1 else "items remain"
+        print(f"{remaining} recovery {noun}. Run termrecall list to inspect the workspace.", file=stdout)
+        kinds = {outcome.kind for outcome in response.outcomes}
+        if OutcomeKind.UNCERTAIN in kinds:
+            print(f"Check existing tabs before retrying with termrecall restore --retry {response.attempt_id}.",
+                  file=stdout)
+        elif kinds & {OutcomeKind.SKIP, OutcomeKind.FAILURE}:
+            print(f"Retry this attempt with termrecall restore --retry {response.attempt_id}.", file=stdout)
         return EXIT_WARNING
     print("restore state saved", file=stdout)
     return EXIT_OK
 
 
+def _choose_capture_conversation(
+    client: ServiceClient, workspace_id: str, item: RecoveryItemView, stdin: TextIO,
+    stdout: TextIO, stderr: TextIO,
+) -> tuple[bool, RestoreOptionView | None]:
+    offsets = [0]
+    print(f"Choose a saved {item.agent_tool} conversation in {clean_preview(item.directory)}.", file=stdout)
+    while True:
+        page = _request(client, RestoreOptionsRequest(workspace_id, item.item_id, offsets[-1]), stderr)
+        if not isinstance(page, RestoreOptionsResponse) or (page.tool, page.directory) != (item.agent_tool, item.directory):
+            return False, None
+        if not page.options:
+            print(f"No resumable conversation for {item.item_id}. Opening the directory only.", file=stdout)
+            return True, None
+        print(f"Saved conversations, page {len(offsets)}", file=stdout)
+        for number, option in enumerate(page.options, 1):
+            print(f"  {number}. {relative_time(option.last_activity)}  {option.session_id}", file=stdout)
+            if option.summary:
+                print(f"     {clean_preview(option.summary)}", file=stdout)
+        for_navigation = []
+        if page.next_offset is not None and page.next_offset > offsets[-1]:
+            for_navigation.append("n next page")
+        if len(offsets) > 1:
+            for_navigation.append("p previous page")
+        menu = ", ".join(["number", *for_navigation, "0 directory only", "q cancel batch"])
+        while True:
+            print(f"Choose [{menu}] ", end="", file=stdout, flush=True)
+            answer = _readline(stdin)
+            if answer is None or answer.strip().casefold() in {"q", "quit", "cancel"}:
+                return False, None
+            choice = answer.strip().casefold()
+            if choice == "0":
+                return True, None
+            if choice == "n" and page.next_offset is not None and page.next_offset > offsets[-1]:
+                offsets.append(page.next_offset)
+                break
+            if choice == "p" and len(offsets) > 1:
+                offsets.pop()
+                break
+            if choice.isascii() and choice.isdecimal() and len(choice) <= 2 and 1 <= int(choice) <= len(page.options):
+                return True, page.options[int(choice) - 1]
+
+
+def _capture_approvals(
+    client: ServiceClient, workspace_id: str, items: Sequence[RecoveryItemView], stdin: TextIO,
+    stdout: TextIO, stderr: TextIO, *, directory_only: bool, attempt_id: str | None = None,
+) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...], list[tuple[str, str]]] | None:
+    approvals: list[str] = []
+    choices: list[tuple[str, str]] = []
+    preview: list[tuple[str, str]] = []
+    for item in items:
+        action = "Open directory only"
+        if item.level is RestorationLevel.UNAVAILABLE:
+            action = "Unavailable terminal adapter"
+        elif directory_only or item.directory_warning:
+            if item.directory_warning:
+                action += " (fallback directory)"
+        elif item.agent_tool:
+            session_id = item.bound_session_id
+            token = ""
+            if item.retry_resume_key:
+                page = _request(client, RestoreOptionsRequest(workspace_id, item.item_id, attempt_id=attempt_id), stderr)
+                if not isinstance(page, RestoreOptionsResponse) or (page.tool, page.directory) != (item.agent_tool, item.directory):
+                    return None
+                preferred = next((entry for entry in page.options if entry.token == item.retry_resume_key), None)
+                if preferred is None:
+                    print(f"Previously selected conversation unavailable for {item.item_id}.", file=stdout)
+                    session_id = ""
+                else:
+                    session_id, token = preferred.session_id, preferred.token
+            if session_id:
+                use_session = _capture_action_choice(
+                    f"Resume {item.agent_tool} conversation {session_id}?", stdin, stdout,
+                )
+                if use_session is None:
+                    return None
+            else:
+                proceed, chosen = _choose_capture_conversation(client, workspace_id, item, stdin, stdout, stderr)
+                if not proceed:
+                    return None
+                use_session = chosen is not None
+                if chosen is not None:
+                    session_id, token = chosen.session_id, chosen.token
+            if use_session:
+                approvals.append(item.item_id)
+                if token:
+                    choices.append((item.item_id, token))
+                action = f"Resume {item.agent_tool} {session_id}"
+        elif item.replay_eligible and item.replay_display is not None:
+            command = clean_preview(_safe_value(item.replay_display))
+            restart = _capture_action_choice(f"Restart command {command} for {item.item_id}?", stdin, stdout)
+            if restart is None:
+                return None
+            if restart:
+                approvals.append(item.item_id)
+                action = f"Restart command {command}"
+        preview.append((action, item.directory))
+    return tuple(approvals), tuple(choices), preview
 
 
 def _restore_from_timestamp(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
-    """Server-less restore: list timestamp candidates, let the user pick, and
-    launch one terminal window with N tabs (one per selected session), each
-    running that tool resume command in its recorded cwd.
+    from termrecall.smart_restore import run_smart_restore
 
-    No background server, no daemon, no capture — just reads the tools own
-    session stores by date, shows relative time + summary, and resumes.
-    """
-    from pathlib import Path
-    from termrecall.backends import candidates_from_timestamp, relative_time
-    from termrecall.adapters.base import LaunchItem
-    from termrecall.adapters.registry import create_adapter, detect_adapter
-
-    cands = candidates_from_timestamp(Path.home())
-    if not cands:
-        print("no restorable sessions found in any tool store", file=stdout)
-        print("(run codex / pi / hermes / claude at least once; their session files are what termrecall reads)", file=stdout)
-        return EXIT_WARNING
-
-    # Show the candidates with relative time + summary.
-    print(f"{len(cands)} restorable session(s) (timestamp backend, no server):", file=stdout)
-    for idx, c in enumerate(cands, 1):
-        ago = relative_time(c.last_activity)
-        label = c.summary or c.session_id[:18]
-        print(f"  {idx}: {ago:8s}  [{c.tool}]  {c.cwd}", file=stdout)
-        print(f"     resume: {c.resume_command or '(no resume command)'}", file=stdout)
-        if c.summary:
-            print(f"     {label[:70]}", file=stdout)
-
-    # Select exactly the sessions to restore.  The list already contains every
-    # historical session, so the selected numbers are authoritative; do not ask
-    # the user a second, ambiguous per-folder question.
-    if getattr(args, "retry", None):
+    if args.retry:
         print("timestamp backend does not support --retry; use the capture backend", file=stderr)
         return EXIT_FAILURE
-    if getattr(args, "all", False):
-        if not getattr(args, "confirm_all_history", False):
-            print("refusing --all in timestamp mode: it selects historical sessions", file=stderr)
-            print("select specific numbers, or add --confirm-all-history deliberately", file=stderr)
-            return EXIT_REFUSED
-        chosen = list(range(1, len(cands) + 1))
-    else:
-        if not stdin.isatty():
-            print("restore refused: session selection requires an interactive terminal", file=stderr)
-            return EXIT_REFUSED
-        print("Select session numbers (comma-separated), or press Enter to cancel: ", end="", file=stdout)
-        answer = _readline(stdin)
-        if answer is None or not answer.strip():
-            print("restore cancelled", file=stderr)
-            return EXIT_REFUSED
-        try:
-            chosen = [int(x.strip()) for x in answer.split(",")]
-        except ValueError:
-            print("invalid selection", file=stderr)
-            return EXIT_FAILURE
-        if not chosen or len(chosen) != len(set(chosen)):
-            print("invalid selection: duplicate or empty session number", file=stderr)
-            return EXIT_FAILURE
-        if any(i < 1 or i > len(cands) for i in chosen):
-            print("selection out of range", file=stderr)
-            return EXIT_FAILURE
-
-    selected = [cands[num - 1] for num in chosen]
-
-    # Launch: one terminal window with N tabs.
-    adapter_name = detect_adapter() or "gnome-terminal"
-    adapter = create_adapter(adapter_name)
-    if adapter is None:
-        print(f"no supported terminal found (detected {adapter_name})", file=stderr)
-        return EXIT_FAILURE
-    launch_items: list[LaunchItem] = []
-    for c in selected:
-        if not Path(c.cwd).is_dir():
-            print(f"warning: {c.cwd} no longer exists; skipping", file=stderr)
-            continue
-        launch_items.append(LaunchItem(item_id=c.item_id, cwd=Path(c.cwd), approved_command=c.resume_command or None))
-    if not launch_items:
-        print("no restorable items (all cwds missing)", file=stderr)
-        return EXIT_WARNING
-    actions = adapter.plan(tuple(launch_items))
-    print(f"\nrestoring {len(launch_items)} session(s)...", file=stdout)
-    outcomes = adapter.execute(actions, attempt_id=f"timestamp-{int(time.time())}")
-    failed = False
-    for outcome in outcomes:
-        kind = outcome.kind.value
-        msg = outcome.message
-        print(f"  {outcome.item_id}: {kind} ({msg})", file=stdout)
-        failed = failed or kind in {"failure", "warning"}
-    return EXIT_WARNING if failed else EXIT_OK
+    if args.all and not args.confirm_all_history:
+        print("refusing --all in timestamp mode without --confirm-all-history", file=stderr)
+        return EXIT_REFUSED
+    try:
+        return run_smart_restore(
+            stdin, stdout, stderr, select_all=args.all, directory_only=args.directory_only,
+        )
+    except KeyboardInterrupt:
+        print("restore cancelled; no command was approved", file=stderr)
+        return EXIT_REFUSED
 
 
-def _restore(args: argparse.Namespace, client: ServiceClient, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
+def _bare_restore(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
+    if not stdin.isatty() or not _capture_socket_available():
+        return _restore_from_timestamp(args, stdin, stdout, stderr)
+    try:
+        client = _service_client()
+        listed = _fetch_workspace(client)
+    except (ServiceUnavailable, OSError, ValueError):
+        return _restore_from_timestamp(args, stdin, stdout, stderr)
+    if not isinstance(listed, RestoreListResponse) or not listed.workspace_id or not listed.items:
+        return _restore_from_timestamp(args, stdin, stdout, stderr)
+
+    count = len(listed.items)
+    print("\n  TermRecall", file=stdout)
+    print(f"  1  Captured workspace · {count} {'tab' if count == 1 else 'tabs'}", file=stdout)
+    print("  2  Saved conversations", file=stdout)
+    print("\n  Restore source [1, 2, q] ", end="", file=stdout, flush=True)
+    choice = stdin.readline().strip().casefold()
+    if choice == "1":
+        return _restore(args, client, stdin, stdout, stderr, listed=listed, smart_picker=True)
+    if choice == "2":
+        return _restore_from_timestamp(args, stdin, stdout, stderr)
+    print("Restore cancelled.", file=stderr)
+    return EXIT_REFUSED
+
+
+def _restore(
+    args: argparse.Namespace, client: ServiceClient, stdin: TextIO, stdout: TextIO, stderr: TextIO,
+    *, listed: RestoreListResponse | None = None, smart_picker: bool = False,
+) -> int:
     # Timestamp backend is fully server-less (reads the tools' own stores).
     # auto/capture go through the background server, falling back to the
     # timestamp candidates only when the server has no workspace to offer.
     backend = getattr(args, "backend", "auto")
     if backend == "timestamp":
         return _restore_from_timestamp(args, stdin, stdout, stderr)
-    listed = _list_response(client, stdout, stderr, display=False)
+    if listed is None:
+        listed = _list_response(client, stdout, stderr, display=False)
     if listed is None:
         if backend == "auto":
             # The capture server is optional in auto mode.  A stopped daemon,
@@ -498,6 +575,7 @@ def _restore(args: argparse.Namespace, client: ServiceClient, stdin: TextIO, std
             return _restore_from_timestamp(args, stdin, stdout, stderr)
         print("capture backend: no recovery workspace is available", file=stderr)
         return EXIT_WARNING
+    _show_capture_age(listed, stdout)
     try:
         if args.retry:
             retry_listed = _list_response(
@@ -507,19 +585,20 @@ def _restore(args: argparse.Namespace, client: ServiceClient, stdin: TextIO, std
                 display=False,
                 request=RestoreListRequest(listed.workspace_id, args.retry),
             )
-            if retry_listed is None:
+            if retry_listed is None or retry_listed.workspace_id is None:
                 return EXIT_FAILURE
             listed = retry_listed
-            selected = {item.item_id for item in listed.items}
-            if (
-                not args.directory_only
-                and _requires_interactive_approval(listed.items, selected)
-                and not stdin.isatty()
-            ):
-                print("restore refused: command approval requires an interactive terminal", file=stderr)
-                return EXIT_REFUSED
-            approved = _approvals(listed.items, selected, stdin, stdout, directory_only=args.directory_only)
-            request = RestoreRetryRequest(listed.workspace_id, args.retry, approved)
+            selected_items = tuple(listed.items)
+            uncertain = any(item.launch_uncertain for item in listed.items)
+            if uncertain:
+                if not stdin.isatty():
+                    print("Retrying an uncertain launch requires an interactive terminal.", file=stderr)
+                    return EXIT_REFUSED
+                print("Some tabs may already be open. Retry anyway? [y/N] ",
+                      end="", file=stdout, flush=True)
+                if stdin.readline().strip().casefold() not in {"y", "yes"}:
+                    print("Restore cancelled.", file=stderr)
+                    return EXIT_REFUSED
         else:
             if args.all:
                 selected_ids = tuple(item.item_id for item in listed.items)
@@ -527,20 +606,57 @@ def _restore(args: argparse.Namespace, client: ServiceClient, stdin: TextIO, std
                 if not stdin.isatty():
                     print("restore refused: item selection requires an interactive terminal", file=stderr)
                     return EXIT_REFUSED
-                selected_ids = _select_items(listed.items, stdin, stdout)
+                if smart_picker:
+                    from termrecall.smart_restore import select_candidates
+
+                    rows = [
+                        RestoreCandidate(
+                            item.item_id,
+                            item.agent_tool or _resume_display_for_item(item)[3],
+                            item.bound_session_id,
+                            item.directory,
+                            (_uncertain_launch_hint(item) if item.launch_uncertain else item.resume_summary),
+                            "", listed.captured_at or "", item.resume_command, "capture",
+                        )
+                        for item in listed.items
+                    ]
+                    batch = select_candidates(rows, stdin, stdout, stderr)
+                    if not batch:
+                        return EXIT_REFUSED
+                    selected_ids = tuple(row.item_id for row in batch)
+                else:
+                    selected_ids = _select_items(listed.items, stdin, stdout)
                 if selected_ids is None:
                     print("restore cancelled; no command was approved", file=stderr)
                     return EXIT_REFUSED
-            selected = set(selected_ids)
-            if (
-                not args.directory_only
-                and _requires_interactive_approval(listed.items, selected)
-                and not stdin.isatty()
-            ):
-                print("restore refused: command approval requires an interactive terminal", file=stderr)
+            items_by_id = {item.item_id: item for item in listed.items}
+            selected_items = tuple(items_by_id[item_id] for item_id in selected_ids)
+            uncertain_hints = dict.fromkeys(_uncertain_launch_hint(item) for item in selected_items if item.launch_uncertain)
+            if uncertain_hints:
+                for hint in uncertain_hints:
+                    print(hint, file=stderr)
                 return EXIT_REFUSED
-            approved = _approvals(listed.items, selected, stdin, stdout, directory_only=args.directory_only)
-            request = RestoreExecuteRequest(listed.workspace_id, selected_ids, approved)
+        if not args.directory_only and not stdin.isatty() and _requires_interactive_approval(selected_items):
+            print("restore refused: command approval requires an interactive terminal", file=stderr)
+            return EXIT_REFUSED
+        captured = _capture_approvals(
+            client, listed.workspace_id, selected_items, stdin, stdout, stderr,
+            directory_only=args.directory_only, attempt_id=args.retry,
+        )
+        if captured is None:
+            print("Restore cancelled.", file=stderr)
+            return EXIT_REFUSED
+        approved, choices, preview = captured
+        if stdin.isatty():
+            from termrecall.smart_restore import approve_batch
+
+            if not approve_batch(preview, stdin, stdout):
+                print("Restore cancelled.", file=stderr)
+                return EXIT_REFUSED
+        if args.retry:
+            request = RestoreRetryRequest(listed.workspace_id, args.retry, approved, choices, uncertain)
+        else:
+            request = RestoreExecuteRequest(listed.workspace_id, selected_ids, approved, choices)
     except KeyboardInterrupt:
         print("restore cancelled; no command was approved", file=stderr)
         return EXIT_REFUSED
@@ -551,34 +667,32 @@ def _restore(args: argparse.Namespace, client: ServiceClient, stdin: TextIO, std
 
 
 def _sessions(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
-    """List restorable agent sessions from the tools own stores.
+    """List saved conversations directly from the tools' local stores."""
+    from termrecall.smart_restore import terminal_text
 
-    Needs no background server: reads ~/.codex, ~/.pi, ~/.claude, etc. and
-    shows each session with relative time + summary.  Each layer degrades
-    gracefully: a missing store is skipped, never crashes.
-    """
-    from pathlib import Path
     cands = candidates_from_timestamp(Path.home())
     if args.tool:
-        cands = [c for c in cands if c.tool == args.tool]
+        cands = [c for c in cands if c.tool.casefold() == args.tool.casefold()]
     if args.cwd:
-        from pathlib import Path as _P
-        import os
-        target = os.path.normpath(args.cwd)
+        target = os.path.abspath(os.path.expanduser(args.cwd))
         cands = [c for c in cands if os.path.normpath(c.cwd) == target]
     cands = cands[:args.limit]
     if not cands:
         print("no restorable sessions found", file=stdout)
         return EXIT_WARNING
-    print(f"{len(cands)} restorable session(s) (timestamp backend, no server):", file=stdout)
+    noun = "conversation" if len(cands) == 1 else "conversations"
+    print(f"{len(cands)} saved {noun}", file=stdout)
     for idx, c in enumerate(cands, 1):
         ago = relative_time(c.last_activity)
-        label = c.summary or c.session_id
-        print(f"  {idx}: {ago:8s}  [{c.tool}]  {c.cwd}", file=stdout)
-        print(f"     resume: {c.resume_command or '(no resume command)'}", file=stdout)
-        if c.summary:
-            print(f"     {label[:70]}", file=stdout)
-    print("\nUse: termrecall restore --backend timestamp  to restore these", file=stdout)
+        print(f"  {idx}. {terminal_text(c.tool)}  ·  {ago}  ·  {terminal_text(c.session_id)}", file=stdout)
+        print(f"     {terminal_text(c.cwd)}", file=stdout)
+        if preview := clean_preview(c.title or c.summary):
+            print(f"     {preview}", file=stdout)
+        if c.resume_command:
+            print(f"     Resume command · {terminal_text(c.resume_command)}", file=stdout)
+        elif c.unavailable_reason:
+            print(f"     {terminal_text(c.unavailable_reason)}", file=stdout)
+    print("\nOpen the picker with termrecall restore --backend timestamp", file=stdout)
     return EXIT_OK
 
 
@@ -798,7 +912,7 @@ async def run_login_coordinator(
                 await sleep(0.1)
         else:
             return EXIT_FAILURE
-        listed = await asyncio.to_thread(client.request, RestoreListRequest())
+        listed = await asyncio.to_thread(_fetch_workspace, client)
         if (
             login_chooser_enabled(paths)
             and isinstance(listed, RestoreListResponse)
@@ -875,7 +989,10 @@ def _production_server(paths: XDGPaths, *, state_root: Path | None = None) -> ob
     )
     snapshot = store.load_latest() or Snapshot(1, 0, time.time(), ())
     state = EngineState(snapshot, {}, snapshot.generation)
-    checkpoints = CheckpointManager(store, lambda: server.state.snapshot, time.monotonic, asyncio.sleep)
+    checkpoints = CheckpointManager(
+        store, lambda: server.state.snapshot, time.monotonic, asyncio.sleep,
+        durable_generation=snapshot.generation,
+    )
     server = TermRecallServer(
         paths.runtime_dir / "service.sock",
         os.getuid(),
@@ -892,8 +1009,27 @@ async def _production_chooser(response: RestoreListResponse) -> None:
     executable = shutil.which("gnome-terminal")
     if executable is None:
         return
+    activation = shutil.which("gdbus")
+    if activation is not None:
+        # A cold graphical login can take longer than GNOME's first client
+        # activation call. Wait for the service before requesting one window.
+        with suppress(OSError):
+            readiness = await asyncio.create_subprocess_exec(
+                activation, "wait", "--session", "--activate=org.gnome.Terminal",
+                "--timeout=45", "org.gnome.Terminal",
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await readiness.wait()
+            except asyncio.CancelledError:
+                with suppress(ProcessLookupError):
+                    readiness.terminate()
+                await readiness.wait()
+                raise
     process = await asyncio.create_subprocess_exec(
         executable,
+        "--title",
+        "TermRecall · Restore workspace",
         "--",
         sys.executable,
         "-m",
@@ -1000,14 +1136,27 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         except (OSError, ValueError) as exc:
             print(f"error: {exc}", file=stderr)
             return EXIT_FAILURE
-    # The bare smart restore path must not require a running service or even
-    # construct a service client.  It is explicitly server-less by default.
-    if args.command == "restore" and tuple(argv) == ("restore",):
-        from termrecall.smart_restore import run_smart_restore
-        return run_smart_restore(stdin, stdout, stderr)
+    if args.command == "sessions":
+        return _sessions(args, stdin, stdout, stderr)
+    if args.command == "pi-extension-path":
+        from termrecall.pi_capture import extension_path
+
+        print(extension_path(), file=stdout)
+        return EXIT_OK
+    if args.command == "restore":
+        if args.backend == "timestamp":
+            return _restore_from_timestamp(args, stdin, stdout, stderr)
+        if tuple(argv) == ("restore",):
+            try:
+                return _bare_restore(args, stdin, stdout, stderr)
+            except KeyboardInterrupt:
+                print("restore cancelled; no command was approved", file=stderr)
+                return EXIT_REFUSED
     try:
         client = _service_client()
     except (OSError, ValueError) as exc:
+        if args.command == "restore" and args.backend == "auto":
+            return _restore_from_timestamp(args, stdin, stdout, stderr)
         print(f"error: {exc}", file=stderr)
         return EXIT_FAILURE
     if args.command == "status":
@@ -1020,12 +1169,7 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
             return EXIT_FAILURE
         return EXIT_WARNING if response.workspace_id is None or response.diagnostics else EXIT_OK
     if args.command == "restore":
-        # Only an exactly bare `termrecall restore` uses the smart workflow.
-        # Any explicit option preserves the established capture/timestamp
-        # controls, including --directory-only and --retry.
         return _restore(args, client, stdin, stdout, stderr)
-    if args.command == "sessions":
-        return _sessions(args, stdin, stdout, stderr)
     if args.command == "discard":
         return _discard(args, client, stdin, stdout, stderr)
     return EXIT_FAILURE

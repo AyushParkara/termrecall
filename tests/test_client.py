@@ -10,11 +10,18 @@ from pathlib import Path
 import pytest
 
 from termrecall.client import ServiceClient, ServiceUnavailable
-from termrecall.protocol import MAX_RESPONSE_BYTES, StatusRequest, StatusResponse, encode_response
+from termrecall.protocol import (
+    MAX_RESPONSE_BYTES,
+    RestoreExecuteRequest,
+    RestoreResultResponse,
+    StatusRequest,
+    StatusResponse,
+    encode_response,
+)
 
 
 @contextmanager
-def unix_server(path: Path, response: bytes | None, delayed_extra: bytes = b""):
+def unix_server(path: Path, response: bytes | None, delayed_extra: bytes = b"", delay: float = 0):
     ready = threading.Event()
 
     def serve() -> None:
@@ -28,7 +35,12 @@ def unix_server(path: Path, response: bytes | None, delayed_extra: bytes = b""):
                 if response is None:
                     threading.Event().wait(0.2)
                 else:
-                    connection.sendall(response)
+                    if delay:
+                        threading.Event().wait(delay)
+                    try:
+                        connection.sendall(response)
+                    except BrokenPipeError:
+                        return
                     if delayed_extra:
                         threading.Event().wait(0.01)
                         connection.sendall(delayed_extra)
@@ -56,6 +68,14 @@ def test_response_is_bounded_by_timeout(tmp_path: Path) -> None:
     with unix_server(tmp_path / "service.sock", None) as path:
         with pytest.raises(ServiceUnavailable, match="timed out"):
             ServiceClient(path, timeout=0.01).request(StatusRequest())
+
+
+def test_restore_waits_longer_than_a_service_probe(tmp_path: Path) -> None:
+    workspace = "0123456789abcdef"
+    expected = RestoreResultResponse(workspace, "fedcba9876543210", (), ())
+    request = RestoreExecuteRequest(workspace, ("item-1",), ())
+    with unix_server(tmp_path / "service.sock", encode_response(expected), delay=0.08) as path:
+        assert ServiceClient(path, timeout=0.01).request(request) == expected
 
 
 @pytest.mark.parametrize(

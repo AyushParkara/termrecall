@@ -6,10 +6,33 @@
 - GNOME Terminal and interactive Bash
 - Python 3.12 with `venv`
 - A C11 compiler (`cc`) for the native nonblocking helper
+- `uv` and a locally available `setuptools>=77` build dependency
 
 ## Bootstrap with ./install.sh (primary method)
 
-From a verified source checkout, the POSIX bootstrap owns application fresh install and upgrade. It refuses root/sudo, checks the prerequisites, runs the source-tree `installer_probe.py` as the authoritative read-only planner, renders a dry-run plan on request, and on real execution builds an isolated wheel, stages a delegate venv, and calls `installer_probe.py launch-delegate` which re-plans read-only, verifies digest/drift, and spawns the hidden installed bootstrap with bounded canonical request/plan descriptors. The shell never substitutes the running process, performs unchecked recursive deletion, escalates privileges, or creates payload files, FIFOs, or process substitution.
+Use a verified, user-owned source checkout. The checkout root and checked source files must have group and other write permissions disabled. Run the bootstrap as your regular user.
+
+### If the checkout is group writable (the usual default)
+
+A normal `git clone` under a common umask is group writable, so `./install.sh` refuses it before changing anything and prints the exact command for your path. The installer never loosens or fixes permissions on your checkout. Stage a private copy and run the bootstrap from there:
+
+```bash
+umask 077 && mkdir -p "$HOME/.cache" && dest=$(mktemp -d "$HOME/.cache/termrecall-src.XXXXXX") && \
+  cp -R --no-preserve=mode,ownership -- /path/to/termrecall/. "$dest" && \
+  chmod -R go-w "$dest" && cd "$dest" && ./install.sh --commands-only --dry-run
+```
+
+Replace `/path/to/termrecall` with your checkout and the final arguments with the mode you want. The copy is owned by you and only you can write it. Delete it after installing if you like.
+
+For saved conversation history, preview and install the commands-only mode, then run `termrecall restore`.
+
+```bash
+./install.sh --commands-only --dry-run
+./install.sh --commands-only
+termrecall restore
+```
+
+Commands-only installation leaves the integration states as they are. A fresh commands-only installation can browse saved history immediately. Use full mode to enable Bash capture, Cinnamon autostart, and the chooser together.
 
 ```bash
 ./install.sh --full
@@ -24,9 +47,32 @@ MODE  := --full | --no-autostart | --commands-only | --upgrade
 STATE := enable | disable | preserve
 ```
 
-Defaults: `--full=(enable,enable,enable)`, `--no-autostart=(enable,disable,preserve)`, `--commands-only=(preserve,preserve,preserve)`, `--upgrade=(preserve,preserve,preserve)`. Interactive mode (no `MODE`) prompts for the three states with defaults `(enable,disable,preserve)`. `--commands-only` rejects non-`preserve` overrides; `--no-autostart` rejects `--autostart enable`; `--upgrade` rejects every non-`preserve` override. `--dry-run` requires exactly one noninteractive `MODE` and renders the validated plan with zero writes before any `mktemp`, build, or delegate invocation.
+| Mode | Bash capture | Cinnamon autostart | Login chooser |
+| --- | --- | --- | --- |
+| `--full` | Enable | Enable | Enable |
+| `--no-autostart` | Enable | Disable | Preserve |
+| `--commands-only` | Preserve | Preserve | Preserve |
+| `--upgrade` | Preserve | Preserve | Preserve |
+| Interactive | Enable | Disable | Preserve |
 
-Do not run the bootstrap as root or under `sudo`. It never contacts a package index during the offline wheel build.
+The table shows defaults. Interactive mode prompts for all three states. `--commands-only` and `--upgrade` accept only `preserve` for integration overrides. `--no-autostart` permits `disable` or `preserve` for autostart. `--dry-run` requires one named mode and prints the installation plan before making any changes.
+
+The default wheel build is offline. It uses `setuptools>=77` from the `uv` cache or a local wheel directory. Before building, `./install.sh` checks both prerequisites and, if one is missing, stops with the fix:
+
+- **`uv is not installed`**: install it for your user, for example `pipx install uv` (`sudo apt install pipx` first if needed), and make sure `~/.local/bin` is on `PATH`. Other methods are listed at <https://docs.astral.sh/uv/getting-started/installation/>.
+- **`setuptools>=77 is not available offline`**: fill the `uv` cache once while online, then re-run the installer.
+
+```bash
+uv run --no-project --python 3.12 --with 'setuptools>=77' python -c pass
+```
+
+To supply a verified build dependency locally instead, place the setuptools wheel in a directory and set `UV_FIND_LINKS` to its absolute path.
+
+```bash
+UV_FIND_LINKS=/path/to/local/wheels ./install.sh --commands-only
+```
+
+The resulting wheel includes a compiled Linux helper and carries the platform tag of the build system. Build the wheel on the intended platform and libc for deployment.
 
 ## Reconfigure installed integrations (no reinstall)
 
@@ -40,6 +86,22 @@ termrecall doctor
 ```
 
 `setup` defaults every omitted state to `preserve` and rejects application modes, `--upgrade`, source/wheel/probe/descriptor flags, and positionals.
+
+## Opt in to Pi session capture
+
+With Bash capture enabled and the TermRecall service running, open a newly captured GNOME Terminal tab and print the path of the packaged Pi extension.
+
+```bash
+termrecall pi-extension-path
+```
+
+Paste the printed path literally into a separate command, quoting it if it contains spaces. TermRecall recognizes the direct foreground Pi invocation when the path is supplied this way.
+
+```bash
+pi -e '/absolute/path/printed/by/termrecall.js'
+```
+
+This opts in for that Pi invocation. For ongoing use, explicitly install the reported JavaScript file in the `extensions` directory of your Pi agent configuration. Pi 1.6.1 discovers extensions under `~/.pi/agent/extensions` by default. Store sessions in a directory the TermRecall service can discover. If you use a custom session root, configure the same root for the service. The Pi extension is optional for saved history.
 
 ## Upgrade
 

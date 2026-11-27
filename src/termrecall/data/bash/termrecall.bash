@@ -54,6 +54,7 @@ __termrecall_start_bridge() {
     TERMRECALL_SHELL_ID="shell-$(< /proc/sys/kernel/random/uuid)"
     TERMRECALL_SHELL_ID=${TERMRECALL_SHELL_ID//-/}
     TERMRECALL_COMMAND_SEQUENCE=0
+    export TERMRECALL_SHELL_ID
     boot_id=$(< /proc/sys/kernel/random/boot_id) || return 0
     stat=$(< "/proc/$$/stat") || return 0
     stat=${stat##*) }
@@ -64,6 +65,9 @@ __termrecall_start_bridge() {
     TERMRECALL_BRIDGE_PROGRAM=${TERMRECALL_BRIDGE_PROGRAM:-termrecall-bridge}
     TERMRECALL_NONBLOCK_PROGRAM=${TERMRECALL_NONBLOCK_PROGRAM:-termrecall-nonblock}
     coproc TERMRECALL_BRIDGE {
+        # Bash can hang up this process group while the exit event is queued.
+        # Let the bridge drain its pipe and stop at EOF.
+        trap '' HUP
         exec "$TERMRECALL_BRIDGE_PROGRAM" --socket "$socket" \
             --shell-id "$TERMRECALL_SHELL_ID" --boot-id "$boot_id" \
             --pid "$$" --start-time "$start_time" \
@@ -95,6 +99,7 @@ __termrecall_preexec() {
         escaped=$REPLY
         ((TERMRECALL_COMMAND_SEQUENCE++))
         __termrecall_active_sequence=$TERMRECALL_COMMAND_SEQUENCE
+        export TERMRECALL_ACTIVE_COMMAND=$__termrecall_active_sequence
         frame="{\"schema_version\":1,\"type\":\"command_started\",\"shell_id\":\"$TERMRECALL_SHELL_ID\",\"command_sequence\":$TERMRECALL_COMMAND_SEQUENCE,\"command\":\"$escaped\"}"
         __termrecall_queue "$frame"
     fi
@@ -111,7 +116,7 @@ __termrecall_prompt() {
     if [[ -n ${__termrecall_active_sequence-} ]]; then
         frame="{\"schema_version\":1,\"type\":\"command_finished\",\"shell_id\":\"$TERMRECALL_SHELL_ID\",\"command_sequence\":$__termrecall_active_sequence,\"exit_status\":$prior_status}"
         __termrecall_queue "$frame"
-        unset __termrecall_active_sequence
+        unset __termrecall_active_sequence TERMRECALL_ACTIVE_COMMAND
     fi
     cwd=$PWD
     if ((${#cwd} <= 768)) && __termrecall_json_string "$cwd"; then
@@ -152,6 +157,7 @@ __termrecall_debug_trap() {
                 elif [[ -z ${__termrecall_active_sequence-} ]] && ((${#command} > 0 && ${#command} <= 3072)) && __termrecall_json_string "$command"; then
                     ((TERMRECALL_COMMAND_SEQUENCE++))
                     __termrecall_active_sequence=$TERMRECALL_COMMAND_SEQUENCE
+                    export TERMRECALL_ACTIVE_COMMAND=$__termrecall_active_sequence
                     __termrecall_queue "{\"schema_version\":1,\"type\":\"command_started\",\"shell_id\":\"$TERMRECALL_SHELL_ID\",\"command_sequence\":$TERMRECALL_COMMAND_SEQUENCE,\"command\":\"$REPLY\"}"
                 fi
                 ;;
@@ -217,7 +223,7 @@ termrecall_uninstall() {
     if [[ -n ${TERMRECALL_BRIDGE_PID-} ]]; then
         kill "$TERMRECALL_BRIDGE_PID" 2>/dev/null || :
     fi
-    unset TERMRECALL_BRIDGE_FD TERMRECALL_BRIDGE_PID __termrecall_installed
+    unset TERMRECALL_BRIDGE_FD TERMRECALL_BRIDGE_PID __termrecall_installed TERMRECALL_SHELL_ID TERMRECALL_ACTIVE_COMMAND
     return "$prior_status"
 }
 

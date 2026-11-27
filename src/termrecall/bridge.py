@@ -175,6 +175,11 @@ class Bridge:
         if self.cwd is None or time.monotonic() < self._retry_at:
             return False
         try:
+            if self._socket is not None:
+                watcher = select.poll()
+                watcher.register(self._socket, select.POLLHUP | select.POLLERR)
+                if watcher.poll(0):
+                    self.close()
             if self.capability is None:
                 self._register()
             response = self._exchange(self._event_request(event))

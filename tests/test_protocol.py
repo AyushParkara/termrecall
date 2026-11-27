@@ -66,6 +66,48 @@ SHELL_ID = "shell-aaaaaaaaaaa"
 CAPABILITY = "a" * 43
 
 
+def test_explicit_resume_choice_round_trips_for_approved_item() -> None:
+    value = {
+        "schema_version": 1,
+        "operation": "restore_execute",
+        "workspace_id": "workspace-a",
+        "selected_item_ids": ["tab-a"],
+        "approved_item_ids": ["tab-a"],
+        "resume_choices": {"tab-a": "a" * 32},
+    }
+    request = decode_request(json_line(value))
+    assert isinstance(request, RestoreExecuteRequest)
+    assert json.loads(encode_request(request)) == value
+
+
+def test_explicit_resume_choice_rejects_unapproved_item() -> None:
+    value = {
+        "schema_version": 1,
+        "operation": "restore_execute",
+        "workspace_id": "workspace-a",
+        "selected_item_ids": ["tab-a"],
+        "approved_item_ids": [],
+        "resume_choices": {"tab-a": "a" * 32},
+    }
+    with pytest.raises(ValueError):
+        decode_request(json_line(value))
+
+
+def test_restore_options_request_accepts_only_the_captured_scope_and_page() -> None:
+    request = {
+        "schema_version": 1,
+        "operation": "restore_options",
+        "workspace_id": "workspace-a",
+        "item_id": "tab-a",
+        "offset": 12,
+    }
+    assert json.loads(encode_request(decode_request(json_line(request)))) == request
+    with pytest.raises(ValueError):
+        decode_request(json_line({**request, "cwd": "/unrelated"}))
+    with pytest.raises(ValueError):
+        decode_request(json_line({**request, "offset": -1}))
+
+
 def json_line(value: object) -> bytes:
     return json.dumps(value, separators=(",", ":")).encode() + b"\n"
 

@@ -48,6 +48,7 @@ _V1_BEGIN = b"# >>> termrecall v1 >>>"
 _V1_END = b"# <<< termrecall v1 <<<"
 _LEGACY_BEGIN = b"# BEGIN termrecall"
 _LEGACY_END = b"# END termrecall"
+_PACKAGED_BASH_HOOK = Path(__file__).parent / "data" / "bash" / "termrecall.bash"
 
 _DESKTOP_TEMPLATE = (
     b"[Desktop Entry]\n"
@@ -239,7 +240,18 @@ def _plan_bash(
     transformed = transform_bashrc(current, paths.bash_integration, state)
     after = _file_after(paths.bashrc, before, transformed)
     backup = _bash_backup(paths, prior, before)
-    return (PlannedMutation(paths.bashrc, before, after),), backup
+    bashrc = PlannedMutation(paths.bashrc, before, after)
+    if state is DesiredState.DISABLE:
+        hook = plan_bash_hook_removal(paths, prior, uid)
+        return ((bashrc, hook) if hook is not None else (bashrc,)), backup
+
+    hook_path = paths.bash_integration
+    hook_before = capture_before(hook_path, uid)
+    if hook_before.kind is not ObjectKind.ABSENT:
+        _require_owned_bash_hook(prior, hook_path, hook_before)
+    content = _PACKAGED_BASH_HOOK.read_bytes()
+    hook_after = BeforeImage(str(hook_path), ObjectKind.FILE, 0o600, None, content, _sha256(content))
+    return (bashrc, PlannedMutation(hook_path, hook_before, hook_after)), backup
 
 
 def _owned_for(
@@ -252,6 +264,27 @@ def _owned_for(
         if item.path == text:
             return item
     return None
+
+
+def _require_owned_bash_hook(prior: InstallManifest | None, path: Path, before: BeforeImage) -> None:
+    owned = _owned_for(prior, path)
+    if (
+        owned is None or owned.kind is not ObjectKind.FILE or before.kind is not ObjectKind.FILE
+        or owned.mode != before.mode or owned.content_sha256 != before.content_sha256
+    ):
+        raise ValueError("Bash integration file does not match the manifest")
+
+
+def plan_bash_hook_removal(
+    paths: LifecyclePaths, prior: InstallManifest | None, uid: int,
+) -> PlannedMutation | None:
+    hook_path = paths.bash_integration
+    if _owned_for(prior, hook_path) is None:
+        return None
+    before = capture_before(hook_path, uid)
+    if before.kind is not ObjectKind.ABSENT:
+        _require_owned_bash_hook(prior, hook_path, before)
+    return PlannedMutation(hook_path, before, _absent_after(hook_path))
 
 
 def _plan_autostart(

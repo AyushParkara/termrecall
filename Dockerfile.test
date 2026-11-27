@@ -1,31 +1,35 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Minimal container for running the TermRecall test suite without a GUI.
-# Proves the core (classifier, store, recovery, sessions, resume, server logic)
-# works in an isolated, reproducible environment.
+# Run the TermRecall test suite without a graphical desktop.
 #
 #   docker build -f Dockerfile.test -t termrecall-test .
-#   docker run --rm termrecall-test
-#
-# Tests that require real Unix-socket peer credentials or binding sockets
-# (SO_PEERCRED / bind) need --cap-add=SYS_PTRACE or --privileged, and GUI
-# tests are out of scope here.
+#   docker run --rm --network none termrecall-test
 
 FROM python:3.12-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        gcc python3-dev libc6-dev \
+        gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 
+RUN useradd --create-home --uid 1000 termrecall \
+    && install -d -o termrecall -g termrecall /app
 WORKDIR /app
-COPY pyproject.toml setup.py ./
-COPY src ./src
-COPY tests ./tests
+COPY --chown=termrecall:termrecall pyproject.toml setup.py MANIFEST.in README.md LICENSE THIRD_PARTY.md \
+    install.sh installer_probe.py cleanup_private_tree.py ./
+COPY --chown=termrecall:termrecall LICENSES/ ./LICENSES/
+COPY --chown=termrecall:termrecall docs/INSTALL.md ./docs/
+COPY --chown=termrecall:termrecall docs/acceptance/linux-mint-22.3.md ./docs/acceptance/
+COPY --chown=termrecall:termrecall native/ ./native/
+COPY --chown=termrecall:termrecall src/ ./src/
+COPY --chown=termrecall:termrecall tests/ ./tests/
 
-RUN python -m pip install --no-cache-dir pytest pytest-asyncio \
-    && pip install --no-cache-dir --no-build-isolation -e .
+USER termrecall
+ENV HOME=/home/termrecall
+ENV PATH="/home/termrecall/.venv/bin:${PATH}"
+RUN chmod -R go-w /app \
+    && python -m venv "$HOME/.venv" \
+    && python -m pip install --no-cache-dir uv '.[test]' \
+    && python -m pip download --no-cache-dir --only-binary=:all: --no-deps \
+        --dest "$HOME/wheelhouse" 'setuptools>=77'
 
-# Run the unit suite, deselecting tests that need real socket bind/peer-creds
-# (not available in an unprivileged container).
-CMD ["python", "-m", "pytest", "-q", \
-     "--deselect", "tests/test_bridge.py::test_bridge_real_socket_reconnects_after_malformed_reply_and_uses_new_capability", \
-     "tests/"]
+ENV UV_FIND_LINKS=/home/termrecall/wheelhouse UV_OFFLINE=1
+CMD ["python", "-m", "pytest", "-q", "-m", "not desktop"]

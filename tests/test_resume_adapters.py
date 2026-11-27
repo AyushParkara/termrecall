@@ -9,6 +9,8 @@ assignments so it can safely bypass the replay classifier.
 
 from __future__ import annotations
 
+from subprocess import CompletedProcess, TimeoutExpired
+
 import pytest
 
 import termrecall.sessions
@@ -53,6 +55,12 @@ HELP = {
   --resume SESSION, -r SESSION   Resume a previous session by ID or title
   --continue [SESSION_NAME]      Resume a session by name, or the most recent if no
 """,
+    # Modelled on ``claude --help`` (2.1.x; verified 2026-11-27).
+    "claude": """
+  -c, --continue                        Continue the most recent conversation in the current directory
+  -r, --resume [value]                  Resume a conversation by session ID, or open interactive picker
+  --session-id <uuid>                   Use a specific session ID for the conversation
+""",
     "opencode": """
   -c, --continue      continue the last session
   -s, --session       session id to continue
@@ -76,8 +84,9 @@ def _probe(exe: str, resolver) -> str:
 @pytest.mark.parametrize("exe,expected_cwd,expected_with_id", [
     ("codex", ("codex", "resume", "--last"), ("codex", "resume", "SID")),
     ("pi", ("pi", "--continue"), ("pi", "--session", "SID")),
-    ("hermes", ("hermes", "--continue"), ("hermes", "--session", "SID")),
+    ("hermes", ("hermes", "--continue"), ("hermes", "--resume", "SID")),
     ("opencode", ("opencode", "--continue"), ("opencode", "--session", "SID")),
+    ("claude", ("claude", "--continue"), ("claude", "--resume", "SID")),
 ])
 def test_probe_resolves_best_resume_form(exe, expected_cwd, expected_with_id, monkeypatch):
     monkeypatch.setattr("termrecall.adapters.resume._probe_help_output", _probe)
@@ -96,19 +105,42 @@ def test_non_session_tools_are_rejected(exe, monkeypatch):
     assert match is None
 
 
-def test_resume_works_even_when_launch_was_unsafe(monkeypatch):
-    monkeypatch.setattr("termrecall.adapters.resume._probe_help_output", _probe)
-    monkeypatch.setattr("termrecall.adapters.resume.shutil.which", _resolver)
-    # Isolate the session-store lookup so no real session id is resolved and
-    # the resume falls back to the cwd-only form.
-    monkeypatch.setattr("termrecall.sessions.find_active_session_id", lambda tool: None)
-    monkeypatch.setattr("termrecall.sessions.find_sessions_for_cwd", lambda *a, **k: [])
+@pytest.mark.parametrize("exe", ["pi", "opencode", "hermes", "claude"])
+def test_known_tool_requires_an_explicit_native_id_option(exe, monkeypatch):
+    monkeypatch.setattr("termrecall.adapters.resume._probe_help_output", lambda *_: "  --continue previous session\n")
+    assert find_resume_adapter(exe, resolver=_resolver) is None
+
+
+def test_slow_hermes_help_can_enable_exact_resume_without_repeated_probes(monkeypatch):
+    calls = []
+
+    def probe(argv, *, timeout, **kwargs):
+        calls.append(argv)
+        if timeout < 4.0:
+            raise TimeoutExpired(argv, timeout)
+        return CompletedProcess(argv, 0, HELP["hermes"], "")
+
+    monkeypatch.setattr("termrecall.adapters.resume._PROBE_CACHE", {})
+    monkeypatch.setattr("termrecall.adapters.resume.subprocess.run", probe)
+    for session_id in ("20261124_140501_bcd123", "20261124_140502_bcd456"):
+        match = find_resume_adapter("hermes", resolver=_resolver)
+        assert match is not None
+        assert build_resume_argv(match, session_id) == ("hermes", "--resume", session_id)
+    assert calls == [("/usr/bin/hermes", "--help")]
+
+
+def test_unbound_agent_requires_a_specific_session_for_native_approval(tmp_path):
     command = CommandRecord(1, "codex --yolo", None, CommandDisposition.UNSAFE, True)
     record = RecoveryRecord(1, "ws", 7, 13.5,
-        (RecoveryItemRecord("item", _shell("/srv", command), "previous_boot"),), (), ())
+        (RecoveryItemRecord("item", _shell(str(tmp_path), command), "previous_boot"),), (), ())
     adapter = RecordingAdapter()
-    build_attempt(record, ("item",), {"item"}, adapter, _resolver)
-    assert adapter.items[0].approved_command == "codex resume --last"
+    build_attempt(record, ("item",), set(), adapter, _resolver)
+    assert adapter.items[0].approved_command is None
+    assert adapter.items[0].native_argv is None
+    _, actions = build_attempt(record, ("item",), {"item"}, adapter, _resolver)
+    assert not adapter.items
+    assert actions[0].item_ids == ("item",)
+    assert not actions[0].argv
 
 
 def test_non_resume_command_replays_original_argv(monkeypatch):
@@ -126,7 +158,7 @@ def test_non_resume_command_replays_original_argv(monkeypatch):
 def test_resume_argv_is_free_of_expansions_globs_env(monkeypatch):
     monkeypatch.setattr("termrecall.adapters.resume._probe_help_output", _probe)
     monkeypatch.setattr("termrecall.adapters.resume.shutil.which", _resolver)
-    for exe in ("codex", "pi", "hermes", "opencode"):
+    for exe in ("codex", "pi", "hermes", "opencode", "claude"):
         match = find_resume_adapter(exe, resolver=_resolver)
         assert match is not None
         for argv in (build_resume_argv(match, None), build_resume_argv(match, "SID")):
@@ -151,3 +183,14 @@ def test_unknown_executable_with_no_resume_returns_none(monkeypatch):
         lambda exe, res: "usage: idff\n  --serve   run server\n" if exe == "idff" else "")
     match = find_resume_adapter("idff", resolver=lambda n: "/usr/bin/idff" if n == "idff" else None)
     assert match is None
+
+
+def test_claude_is_a_native_history_tool_resumed_by_uuid(monkeypatch):
+    from termrecall.adapters.resume import NATIVE_HISTORY_TOOLS
+    monkeypatch.setattr("termrecall.adapters.resume._probe_help_output", _probe)
+    assert "claude" in NATIVE_HISTORY_TOOLS
+    match = find_resume_adapter("claude", resolver=_resolver)
+    sid = "11111111-2222-4333-8444-555555555555"
+    assert build_resume_argv(match, sid) == ("claude", "--resume", sid)
+    with pytest.raises(ValueError):
+        build_resume_argv(match, "x; rm -rf ~")

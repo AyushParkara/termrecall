@@ -58,6 +58,7 @@ from termrecall.lifecycle_fs import (
     capture_before,
     delete_quarantine,
     delete_tree_structural,
+    ensure_parent_directory,
     open_lock_infrastructure,
     quarantine_state,
     restore_before,
@@ -66,6 +67,7 @@ from termrecall.lifecycle_fs import (
 )
 from termrecall.lifecycle_integrations import (
     IntegrationPlan,
+    plan_bash_hook_removal,
     plan_installed_integrations,
     plan_integrations,
     render_chooser,
@@ -357,39 +359,14 @@ def _ensure_installer_dir(path: Path, uid: int) -> None:
         raise UnsafeLifecyclePath(f"unsafe installer directory {path}")
 
 
-def _ensure_parent(path: Path, uid: int) -> None:
-    """Create missing ancestor directories of ``path`` as 0700, current-UID."""
-    parent = Path(path).parent
-    if os.path.lexists(parent):
-        return
-    stack: list[Path] = []
-    cur = parent
-    while not os.path.lexists(cur) and cur != cur.parent:
-        stack.append(cur)
-        cur = cur.parent
-    for d in reversed(stack):
-        try:
-            os.mkdir(d, 0o700)
-        except FileExistsError:
-            pass
-        st = os.lstat(d)
-        if (
-            not stat.S_ISDIR(st.st_mode)
-            or st.st_uid != uid
-            or stat.S_IMODE(st.st_mode) != 0o700
-            or st.st_mode & 0o022
-        ):
-            raise UnsafeLifecyclePath(f"unsafe created parent {d}")
-
-
 def _apply_mutation(mutation, uid: int) -> None:
     if mutation.after.kind is ObjectKind.FILE:
-        _ensure_parent(mutation.path, uid)
+        ensure_parent_directory(mutation.path, uid)
         atomic_write(mutation.path, mutation.after.content or b"", mutation.after.mode or 0o600, uid)
     elif mutation.after.kind is ObjectKind.ABSENT:
         _safe_remove(mutation.path, uid)
     elif mutation.after.kind is ObjectKind.SYMLINK:
-        _ensure_parent(mutation.path, uid)
+        ensure_parent_directory(mutation.path, uid)
         atomic_symlink(mutation.path, mutation.after.literal_target or "", uid)
 
 
@@ -407,12 +384,30 @@ def _marker_bytes(generation: Path, install_id: str, generation_id: str) -> byte
     return raw
 
 
-def _make_venv_bin(stage: Path) -> None:
-    venv_bin = stage / "venv" / "bin"
-    venv_bin.mkdir(parents=True, mode=0o700)
+def _create_generation_venv(generation: Path) -> None:
+    subprocess.run(
+        [sys.executable, "-I", "-m", "venv", str(generation / "venv")],
+        check=True, capture_output=True, timeout=60,
+    )
+
+
+def _install_generation_wheel(generation: Path, wheel: Path | None, uid: int) -> None:
+    if wheel is None or not wheel.is_absolute():
+        raise LifecycleError(LifecycleExit.REFUSED, "missing installer wheel")
+    metadata = wheel.stat(follow_symlinks=False)
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != uid:
+        raise LifecycleError(LifecycleExit.REFUSED, "unsafe installer wheel")
+    venv_bin = generation / "venv" / "bin"
+    subprocess.run(
+        [str(venv_bin / "python"), "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
+         "install", "--no-index", "--no-deps", str(wheel)],
+        check=True, capture_output=True, timeout=60,
+    )
     for name in ("termrecall", "termrecall-bridge", "termrecall-nonblock"):
         exe = venv_bin / name
-        exe.write_bytes(b"#!/bin/sh\necho ok\n")
+        installed = exe.stat(follow_symlinks=False)
+        if not stat.S_ISREG(installed.st_mode) or installed.st_uid != uid:
+            raise LifecycleError(LifecycleExit.REFUSED, "unsafe installed command")
         exe.chmod(0o755)
 
 
@@ -477,12 +472,28 @@ def _structural_remove_dir(root: Path, uid: int) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _updated_integration_ownership(
+    paths: LifecyclePaths, plan: IntegrationPlan, previous: Sequence[OwnedObject],
+) -> tuple[OwnedObject, ...]:
+    after = {
+        mutation.path: mutation.after
+        for mutation in (*plan.bash, *plan.autostart, *plan.chooser)
+        if mutation.path != paths.bashrc
+    }
+    retained = [obj for obj in previous if Path(obj.path) not in after]
+    for path, image in after.items():
+        if image.kind is ObjectKind.FILE:
+            retained.append(OwnedObject(str(path), ObjectKind.FILE, image.mode or 0o600, image.content_sha256, None))
+    return tuple(retained)
+
+
 def _build_install_manifest(
     paths: LifecyclePaths,
     request: SetupRequest,
     generation_id: str,
     install_id: str,
     integration_plan: IntegrationPlan,
+    prior: InstallManifest | None,
     before_links: list[BeforeImage],
     before_current: BeforeImage,
     before_manifest: BeforeImage,
@@ -501,19 +512,10 @@ def _build_install_manifest(
             for link in paths.command_links
         ),
     ]
-    # owned integration resources that now exist
-    for mutation in (*integration_plan.autostart, *integration_plan.chooser):
-        if mutation.after.kind is ObjectKind.FILE:
-            owned.append(
-                OwnedObject(str(mutation.path), ObjectKind.FILE, mutation.after.mode or 0o600, mutation.after.content_sha256, None)
-            )
-    if request.bash is DesiredState.ENABLE and paths.bash_integration.exists():
-        content = paths.bash_integration.read_bytes()
-        owned.append(
-            OwnedObject(str(paths.bash_integration), ObjectKind.FILE, 0o600, hashlib.sha256(content).hexdigest(), None)
-        )
+    managed_paths = {str(paths.bash_integration), str(paths.autostart), str(paths.chooser)}
+    previous = tuple(obj for obj in prior.owned if obj.path in managed_paths) if prior else ()
+    owned.extend(_updated_integration_ownership(paths, integration_plan, previous))
     rollback_images = tuple(img for img in (before_current, *before_links, before_manifest) if img.kind is not ObjectKind.ABSENT or True)
-    bash_enabled = integration_plan.bash and request.bash is not DesiredState.DISABLE
     return InstallManifest(
         schema_version=2,
         installer_version="1.0",
@@ -530,8 +532,8 @@ def _build_install_manifest(
         marker=MarkerIdentity(str(marker_path), hashlib.sha256(raw_marker).hexdigest(), 0o600),
         owned=tuple(owned),
         created_parents=(),
-        bash_enabled=bool(bash_enabled),
-        autostart_enabled=request.autostart is DesiredState.ENABLE,
+        bash_enabled=prior.bash_enabled if prior and request.bash is DesiredState.PRESERVE else request.bash is DesiredState.ENABLE,
+        autostart_enabled=prior.autostart_enabled if prior and request.autostart is DesiredState.PRESERVE else request.autostart is DesiredState.ENABLE,
         chooser=integration_plan.chooser_ownership,
         rollback_images=rollback_images,
         bash_backup=integration_plan.bash_backup,
@@ -622,13 +624,14 @@ def _execute_setup_locked(
     injector: FailureInjector,
 ) -> LifecycleExit:
     prior = plan.prior.manifest if plan.prior.present else None
-    integration_plan = plan_integrations(request, paths, prior=prior, uid=uid)
+    try:
+        integration_plan = plan_integrations(request, paths, prior=prior, uid=uid)
+    except (UnsafeLifecyclePath, OSError, ValueError):
+        return LifecycleExit.REFUSED
     before_current = capture_before(paths.current, uid)
     before_links = [capture_before(link, uid) for link in paths.command_links]
     before_manifest = capture_before(paths.manifest, uid)
 
-    _ensure_installer_dir(paths.data_root, uid)
-    _ensure_installer_dir(paths.generations, uid)
     generation_id = secrets.token_hex(16)
     install_id = (prior.install_id if prior is not None else None) or f"install-{secrets.token_hex(8)}"
     stage_path = paths.generations / f".stage-{generation_id}"
@@ -636,29 +639,38 @@ def _execute_setup_locked(
     committed = False
 
     try:
-        # 1. generation stage directory
+        ensure_parent_directory(paths.command_links[0], uid)
+        _ensure_installer_dir(paths.data_root, uid)
+        _ensure_installer_dir(paths.generations, uid)
+        # Prepare the marked generation before installing to its final path.
+        # It stays inactive until the manifest transaction switches the links.
         stage_path.mkdir(mode=0o700)
         injector(FailurePoint.AFTER_STAGE_DIR)
-        # 2. venv (structural for the orchestrator; install.sh installs the real wheel)
-        _make_venv_bin(stage_path)
-        injector(FailurePoint.AFTER_VENV)
-        # 3. wheel install (placeholder record; the delegate receives the wheel)
-        (stage_path / "venv" / "lib").mkdir(mode=0o700, exist_ok=True)
-        (stage_path / "venv" / "lib" / ".installed").write_bytes(install_id.encode())
-        (stage_path / "venv" / "lib" / ".installed").chmod(0o600)
-        injector(FailurePoint.AFTER_WHEEL)
-        # 4. marker + self-check
-        marker_raw = _marker_bytes(paths.generations / generation_id, install_id, generation_id)
+        (stage_path / "venv").mkdir(mode=0o700)
+        final_path = paths.generations / generation_id
+        marker_raw = _marker_bytes(final_path, install_id, generation_id)
         marker_file = stage_path / MARKER_NAME
         marker_file.write_bytes(marker_raw)
         marker_file.chmod(0o600)
-        staged_self_check(stage_path, request, paths, uid)
-        injector(FailurePoint.AFTER_SELF_CHECK)
-        # 5. rename stage -> final generation (same-directory atomic rename)
-        generation_path = paths.generations / generation_id
-        os.rename(stage_path, generation_path)
+        os.rename(stage_path, final_path)
+        generation_path = final_path
         stage_path = None
         injector(FailurePoint.AFTER_GENERATION_RENAME)
+        # Venv scripts contain an absolute shebang. Creating the environment
+        # here keeps the wheel's own entry points valid after activation.
+        _create_generation_venv(generation_path)
+        injector(FailurePoint.AFTER_VENV)
+        _install_generation_wheel(generation_path, request.wheel, uid)
+        injector(FailurePoint.AFTER_WHEEL)
+        staged_self_check(generation_path, request, paths, uid)
+        command = generation_path / "venv" / "bin" / "termrecall"
+        completed = subprocess.run(
+            [str(command), "--help"], check=True, capture_output=True, text=True, timeout=10,
+            env={"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        if "usage: termrecall" not in completed.stdout:
+            raise LifecycleError(LifecycleExit.REFUSED, "installed command self-check failed")
+        injector(FailurePoint.AFTER_SELF_CHECK)
         # 6-8. integrations
         if integration_plan.bash_backup is not None and not (paths.config_root / "bashrc.backup").exists():
             paths.config_root.mkdir(parents=True, exist_ok=True)
@@ -682,7 +694,7 @@ def _execute_setup_locked(
         injector(FailurePoint.AFTER_CURRENT_LINK)
         # 11. manifest (commit point)
         manifest = _build_install_manifest(
-            paths, request, generation_id, install_id, integration_plan,
+            paths, request, generation_id, install_id, integration_plan, prior,
             before_links, before_current, before_manifest, uid,
         )
         paths.manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -769,7 +781,7 @@ def execute_integration_setup(
     try:
         prior = _read_prior_manifest(paths, uid)
         integration_plan = plan_installed_integrations(request, paths, prior=prior, uid=uid)
-    except (LifecycleError, ValueError):
+    except (LifecycleError, UnsafeLifecyclePath, OSError, ValueError):
         return LifecycleExit.REFUSED
     if request.dry_run:
         return LifecycleExit.OK
@@ -854,7 +866,7 @@ def _rewrite_integration_manifest(
         generation_id=prior.generation_id,
         roots=prior.roots,
         marker=prior.marker,
-        owned=prior.owned,
+        owned=_updated_integration_ownership(paths, integration_plan, prior.owned),
         created_parents=prior.created_parents,
         bash_enabled=bash_enabled,
         autostart_enabled=autostart_enabled,
@@ -883,7 +895,7 @@ def plan_uninstall(
     prior = manifest_from_bytes(paths.manifest.read_bytes(), paths, uid)
     snapshot_paths: list[Path] = [paths.manifest, paths.current, *paths.command_links]
     if request.remove_bash:
-        snapshot_paths.append(paths.bashrc)
+        snapshot_paths.extend((paths.bashrc, paths.bash_integration))
     if request.remove_autostart:
         snapshot_paths.append(paths.autostart)
     if request.restore_chooser:
@@ -947,6 +959,7 @@ def _rewrite_manifest_partial(
         chooser = ChooserOwnership(prior.chooser.original, None, False)
     owned = tuple(obj for obj in prior.owned if not (
         (request.remove_autostart and obj.path == str(paths.autostart))
+        or (request.remove_bash and obj.path == str(paths.bash_integration))
     ))
     new_manifest = InstallManifest(
         schema_version=prior.schema_version,
@@ -1014,6 +1027,7 @@ def execute_uninstall(
     committed = False
     mutations: list[BeforeImage] = []
     try:
+        hook_removal = plan_bash_hook_removal(paths, prior, uid) if request.remove_bash else None
         if request.purge_state and paths.state_root.exists():
             quarantine_parent = paths.xdg_state_home / ".termrecall-quarantine"
             quarantined = quarantine_state(paths.state_root, quarantine_parent, prior.install_id, uid)
@@ -1022,6 +1036,9 @@ def execute_uninstall(
             before = capture_before(paths.bashrc, uid)
             _disable_bash_block(paths, uid)
             mutations.append(before)
+        if hook_removal is not None:
+            _apply_mutation(hook_removal, uid)
+            mutations.append(hook_removal.before)
         if request.remove_autostart and paths.autostart.exists():
             before = capture_before(paths.autostart, uid)
             _safe_remove(paths.autostart, uid)

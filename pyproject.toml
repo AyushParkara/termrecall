@@ -1,15 +1,19 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "termrecall"
 version = "0.1.0"
+description = "Reopen saved coding conversations and captured terminal workspaces on Linux."
 requires-python = ">=3.12"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE", "THIRD_PARTY.md", "LICENSES/*"]
 readme = "README.md"
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/AyushParkara/termrecall"
 
 [project.scripts]
 termrecall = "termrecall.cli:main"
@@ -26,4 +30,4 @@ testpaths = ["tests"]
 markers = ["desktop: requires a real supported graphical desktop"]
 
 [tool.setuptools.package-data]
-termrecall = ["data/bash/*.bash", "data/xdg/*.desktop", "libexec/termrecall-nonblock"]
+termrecall = ["data/bash/*.bash", "data/pi/*.js", "data/xdg/*.desktop", "libexec/termrecall-nonblock"]

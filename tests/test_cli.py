@@ -22,6 +22,9 @@ from termrecall.protocol import (
     RestoreExecuteRequest,
     RestoreListRequest,
     RestoreListResponse,
+    RestoreOptionView,
+    RestoreOptionsRequest,
+    RestoreOptionsResponse,
     RestoreResultResponse,
     RestoreRetryRequest,
     SafeExternalText,
@@ -198,19 +201,19 @@ def test_restore_approval_sends_only_ids_never_commands(monkeypatch: pytest.Monk
     result = RestoreResultResponse("workspace-a", "attempt-a", (), ())
     client = FakeClient([RestoreListResponse("workspace-a", items(), ()), result])
     monkeypatch.setattr(cli, "_service_client", lambda: client)
-    stdin, stdout, stderr = streams("1\ny\n")
+    stdin, stdout, stderr = streams("1\ny\ny\n")
     assert cli.run(["restore", "--backend", "capture"], stdin, stdout, stderr) == 0
     request = client.requests[-1]
     assert request == RestoreExecuteRequest("workspace-a", ("item-a",), ("item-a",))
     assert "python app.py" not in repr(request)
 
 
-def test_restore_eof_defaults_to_no_command(monkeypatch: pytest.MonkeyPatch) -> None:
-    client = FakeClient([RestoreListResponse("workspace-a", items(), ()), RestoreResultResponse("workspace-a", "attempt-a", (), ("item-a",))])
+def test_restore_eof_in_command_approval_cancels_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = FakeClient([RestoreListResponse("workspace-a", items(), ())])
     monkeypatch.setattr(cli, "_service_client", lambda: client)
     stdin, stdout, stderr = streams("1\n")
-    assert cli.run(["restore", "--backend", "capture"], stdin, stdout, stderr) == 1
-    assert client.requests[-1] == RestoreExecuteRequest("workspace-a", ("item-a",), ())
+    assert cli.run(["restore", "--backend", "capture"], stdin, stdout, stderr) == cli.EXIT_REFUSED
+    assert client.requests == [RestoreListRequest()]
 
 
 def test_non_tty_cannot_drive_interactive_item_selection(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -283,7 +286,7 @@ def test_retry_uses_fresh_id_only_approvals(monkeypatch: pytest.MonkeyPatch) -> 
         RestoreResultResponse("workspace-a", "attempt-b", (), ()),
     ])
     monkeypatch.setattr(cli, "_service_client", lambda: client)
-    stdin, stdout, stderr = streams("y\n")
+    stdin, stdout, stderr = streams("y\ny\n")
     assert cli.run(["restore", "--retry", "attempt-a"], stdin, stdout, stderr) == 0
     assert client.requests[1] == RestoreListRequest("workspace-a", "attempt-a")
     request = client.requests[-1]
@@ -311,7 +314,7 @@ def test_retry_never_shows_or_approves_item_outside_attempt(monkeypatch: pytest.
         RestoreResultResponse("workspace-a", "attempt-b", (), ()),
     ])
     monkeypatch.setattr(cli, "_service_client", lambda: client)
-    stdin, stdout, stderr = streams("y\n")
+    stdin, stdout, stderr = streams("y\ny\n")
     assert cli.run(["restore", "--retry", "attempt-a"], stdin, stdout, stderr) == 0
     assert "python app.py" not in stdout.getvalue()
     assert "make serve" in stdout.getvalue()
@@ -322,7 +325,7 @@ def test_retry_never_shows_or_approves_item_outside_attempt(monkeypatch: pytest.
 def test_unsupported_adapter_has_required_message(monkeypatch: pytest.MonkeyPatch) -> None:
     client = FakeClient([RestoreListResponse("workspace-a", items(), ()), ErrorResponse(ProtocolError(ErrorCode.ADAPTER_UNAVAILABLE, "terminal adapter unavailable"))])
     monkeypatch.setattr(cli, "_service_client", lambda: client)
-    stdin, stdout, stderr = streams()
+    stdin, stdout, stderr = streams("y\n")
     assert cli.run(["restore", "--all", "--directory-only"], stdin, stdout, stderr) == 3
     assert "only GNOME Terminal is supported" in stderr.getvalue()
 
@@ -382,37 +385,6 @@ def test_show_item_falls_back_to_replay_warning_for_plain_commands() -> None:
     assert "would be restarted, not resumed" in out
 
 
-def test_approvals_resume_defaults_to_yes_on_enter(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Server resolved resume_command; picker only needs find_sessions_for_cwd
-    # when session_count > 1, so stub it for the picker (empty here).
-    monkeypatch.setattr(cli, "find_sessions_for_cwd", lambda cwd: [])
-    item = _codex_item(resume_command="codex resume --last", resume_session_count=0)
-    stdin = io.StringIO("\n")  # Enter = default yes
-    stdout = io.StringIO()
-    approved = cli._approvals((item,), {item.item_id}, stdin, stdout, directory_only=False)
-    assert approved == (item.item_id,)
-    assert "Resume this session? [Y/n]" in stdout.getvalue()
-
-
-def test_approvals_multi_session_picker_shows_summary(monkeypatch: pytest.MonkeyPatch) -> None:
-    sessions = [
-        type("S", (), {"session_id": "sess-1", "summary": "", "first_activity": "2026-08-01", "last_activity": "2026-08-01", "title": "", "tool": "codex"}),
-        type("S", (), {"session_id": "sess-2", "summary": "build the dashboard", "first_activity": "2026-07-01", "last_activity": "2026-07-05", "title": "", "tool": "codex"}),
-    ]
-    monkeypatch.setattr(cli, "find_sessions_for_cwd", lambda cwd: sessions)
-    monkeypatch.setattr(cli, "build_resume_argv", lambda m, sid: ("codex", "resume", sid))
-    monkeypatch.setattr(cli, "find_resume_adapter", lambda exe: type("M", (), {"executable": exe, "contract": type("C",(),{"build":staticmethod(lambda self,exe,sid:("codex","resume",sid))})()})() if exe == "codex" else None)
-    item = _codex_item(resume_command="codex resume sess-1", resume_session_count=2)
-    stdin = io.StringIO("2\n\n")
-    stdout = io.StringIO()
-    approved = cli._approvals((item,), {item.item_id}, stdin, stdout, directory_only=False)
-    out = stdout.getvalue()
-    assert "2 sessions found" in out
-    assert "build the dashboard" in out
-    assert "resuming: codex resume sess-2" in out
-    assert approved == (item.item_id,)
-
-
 def test_bare_restore_does_not_construct_service_client(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bare restore uses the smart timestamp path and needs no server."""
     called = False
@@ -428,3 +400,234 @@ def test_bare_restore_does_not_construct_service_client(monkeypatch: pytest.Monk
     assert cli.run(["restore"], stdin, stdout, stderr) == 1
     assert called is False
     assert "No sessions found" in stdout.getvalue()
+
+
+def test_picker_keeps_matches_after_an_invalid_selection(tmp_path: Path) -> None:
+    from termrecall.backends import RestoreCandidate
+    from termrecall.smart_restore import select_candidates
+
+    rows = [
+        RestoreCandidate(
+            name, "pi", name, str(tmp_path), summary, "", "", "", "timestamp",
+        )
+        for name, summary in (("one", "pagination work"), ("two", "search performance"))
+    ]
+    stdin, stdout, stderr = streams("pagination\n2\n1\n")
+
+    assert select_candidates(rows, stdin, stdout, stderr) == rows[:1]
+    assert "Selection must use distinct numbers from 1 to 1." in stderr.getvalue()
+    assert "Filter · pagination" in stdout.getvalue()
+
+
+def test_history_confirmation_preserves_long_directory_and_full_session_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from termrecall import smart_restore
+    from termrecall.backends import RestoreCandidate
+
+    directory = tmp_path / ("a" * 120) / ("b" * 120) / "project-end"
+    directory.mkdir(parents=True)
+    session_id = "session-" + "c" * 112
+    candidate = RestoreCandidate(
+        "one", "codex", session_id, str(directory), "", "", "",
+        "codex resume " + session_id, "timestamp",
+    )
+    monkeypatch.setattr(smart_restore, "candidates_from_timestamp", lambda home: [candidate])
+    stdin, stdout, stderr = streams("1\nn\n")
+
+    assert smart_restore.run_smart_restore(stdin, stdout, stderr) == cli.EXIT_REFUSED
+    preview = stdout.getvalue().split("Open 1 tab?", 1)[1]
+    assert session_id in preview
+    assert str(directory) in preview
+
+
+@pytest.mark.parametrize("answer", ["", "\n", "no\n", "maybe\n"])
+def test_bare_history_requires_an_explicit_yes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    from termrecall import smart_restore
+    from termrecall.backends import RestoreCandidate
+
+    candidate = RestoreCandidate(
+        "pi-one", "pi", "session-one", str(tmp_path), "", "", "",
+        "pi --session session-one", "timestamp",
+    )
+    monkeypatch.setattr(smart_restore, "candidates_from_timestamp", lambda home: [candidate])
+    monkeypatch.setattr(smart_restore, "detect_adapter", lambda: "gnome-terminal")
+
+    def unexpected_adapter(name):
+        pytest.fail(f"restore was not approved for {name}")
+
+    monkeypatch.setattr(smart_restore, "create_adapter", unexpected_adapter)
+    stdin, stdout, stderr = streams(f"1\n{answer}")
+    assert smart_restore.run_smart_restore(stdin, stdout, stderr) == cli.EXIT_REFUSED
+    assert "session-one" in stdout.getvalue()
+
+
+def test_timestamp_picker_bypasses_service_without_runtime_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from termrecall import smart_restore
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setattr(smart_restore, "candidates_from_timestamp", lambda home: [])
+    stdin, stdout, stderr = streams()
+    assert cli.run(["restore", "--backend", "timestamp"], stdin, stdout, stderr) == cli.EXIT_WARNING
+    assert "No sessions found" in stdout.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_login_chooser_waits_for_terminal_activation_and_opens_once(monkeypatch):
+    events = []
+
+    class Process:
+        def __init__(self, name):
+            self.name = name
+
+        async def wait(self):
+            events.append(("ready", self.name))
+            return 0
+
+    async def start(*args, **kwargs):
+        events.append(("start", Path(args[0]).name))
+        return Process(Path(args[0]).name)
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(cli.asyncio, "create_subprocess_exec", start)
+    await cli._production_chooser(RestoreListResponse(None, (), ()))
+
+    assert events == [
+        ("start", "gdbus"), ("ready", "gdbus"),
+        ("start", "gnome-terminal"), ("ready", "gnome-terminal"),
+    ]
+
+
+def test_bare_restore_offers_captured_workspace_first(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from termrecall import smart_restore
+
+    item = RecoveryItemView(
+        "item-one", "shell-one", SafeExternalText.catalog("previous_boot"),
+        RestorationLevel.PARTIAL, str(tmp_path), None, None, False,
+    )
+    client = FakeClient([
+        RestoreListResponse("workspace-one", (item,), ()),
+        RestoreResultResponse("workspace-one", "attempt-one", (), ()),
+    ])
+    monkeypatch.setattr(cli, "_capture_socket_available", lambda: True, raising=False)
+    monkeypatch.setattr(cli, "_service_client", lambda: client)
+    monkeypatch.setattr(smart_restore, "candidates_from_timestamp", lambda home: [])
+    stdin, stdout, stderr = streams("1\n1\ny\n")
+    assert cli.run(["restore"], stdin, stdout, stderr) == cli.EXIT_OK
+    assert "Captured workspace" in stdout.getvalue()
+    assert client.requests == [
+        RestoreListRequest(), RestoreExecuteRequest("workspace-one", ("item-one",), ())
+    ]
+
+
+@pytest.mark.parametrize("confirmation", ["y\n", "", "n\n"])
+def test_capture_preview_uses_the_exact_older_server_choice_before_launch(
+    monkeypatch: pytest.MonkeyPatch, confirmation: str,
+) -> None:
+    from dataclasses import replace
+
+    command, idle = items()
+    agent = replace(command, item_id="item-codex", replay_display=None, replay_eligible=False, agent_tool="codex")
+    old_id = "01a014ef-679a-7e53-9129-decaba380001"
+    old_token = "a" * 32
+    client = FakeClient([
+        RestoreListResponse("workspace-a", (agent, idle, command), ()),
+        RestoreOptionsResponse("codex", agent.directory, (
+            RestoreOptionView("b" * 32, "01a014ef-679a-7e53-9129-decaba380002", "Recent almost-matching ID", ""),
+        ), 12),
+        RestoreOptionsResponse("codex", agent.directory, (
+            RestoreOptionView(old_token, old_id, "Older exact conversation", ""),
+        )),
+        RestoreResultResponse("workspace-a", "attempt-a", (), ()),
+    ])
+    monkeypatch.setattr(cli, "_service_client", lambda: client)
+    monkeypatch.setattr("termrecall.resume_selection.resume_options", lambda *_: pytest.fail("CLI opened its catalog"))
+    monkeypatch.setenv("CODEX_HOME", "/cli-specific-home")
+    stdin, stdout, stderr = streams(f"1,2,3\nn\n1\ny\n{confirmation}")
+    expected = cli.EXIT_OK if confirmation == "y\n" else cli.EXIT_REFUSED
+
+    assert cli.run(["restore", "--backend", "capture"], stdin, stdout, stderr) == expected
+    output = stdout.getvalue()
+    assert "Older exact conversation" in output
+    preview = output.split("Open 3 tabs?", 1)[1]
+    assert f"Resume codex {old_id}" in preview
+    assert "Open directory only" in preview
+    assert "Restart command python app.py" in preview
+    assert client.requests[:3] == [
+        RestoreListRequest(),
+        RestoreOptionsRequest("workspace-a", "item-codex"),
+        RestoreOptionsRequest("workspace-a", "item-codex", 12),
+    ]
+    if expected == cli.EXIT_OK:
+        assert client.requests[3:] == [RestoreExecuteRequest(
+            "workspace-a", ("item-codex", "item-b", "item-a"), ("item-codex", "item-a"),
+            (("item-codex", old_token),),
+        )]
+    else:
+        assert len(client.requests) == 3
+
+
+@pytest.mark.parametrize("answer", ["", "q\n"])
+def test_capture_cancel_at_manual_picker_revokes_all_selected_tabs(
+    monkeypatch: pytest.MonkeyPatch, answer: str,
+) -> None:
+    from dataclasses import replace
+
+    command, idle = items()
+    agent = replace(command, replay_display=None, replay_eligible=False, agent_tool="codex")
+    client = FakeClient([
+        RestoreListResponse("workspace-a", (agent, idle), ()),
+        RestoreOptionsResponse("codex", agent.directory, (
+            RestoreOptionView("a" * 32, "session-one", "Older exact conversation", ""),
+        )),
+    ])
+    monkeypatch.setattr(cli, "_service_client", lambda: client)
+    monkeypatch.setattr("termrecall.resume_selection.resume_options", lambda *_: pytest.fail("CLI opened its catalog"))
+    stdin, stdout, stderr = streams(f"1,2\n{answer}")
+    assert cli.run(["restore", "--backend", "capture"], stdin, stdout, stderr) == cli.EXIT_REFUSED
+    assert client.requests == [RestoreListRequest(), RestoreOptionsRequest("workspace-a", "item-a")]
+
+
+def test_capture_explains_how_to_retry_an_unconfirmed_tab(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    item = replace(items()[0], launch_uncertain=True, uncertain_attempt_id="interrupted-attempt")
+    client = FakeClient([RestoreListResponse("workspace-a", (item,), ())])
+    monkeypatch.setattr(cli, "_service_client", lambda: client)
+    stdin, stdout, stderr = streams("1\n")
+    assert cli.run(["restore", "--backend", "capture"], stdin, stdout, stderr) == cli.EXIT_REFUSED
+    retry = "termrecall restore --retry interrupted-attempt"
+    assert retry in stdout.getvalue() and retry in stderr.getvalue()
+    assert client.requests == [RestoreListRequest()]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_capture_loads_all_roster_pages_before_opening_tabs(monkeypatch: pytest.MonkeyPatch, changed: bool) -> None:
+    first, second = items()
+    roster_token = "c" * 32
+    captured_at = "2026-08-20T10:00:00Z"
+    page_two = RestoreListResponse("workspace-a", (second,), (), roster_token=roster_token, captured_at=captured_at)
+    if changed:
+        page_two = ErrorResponse(ProtocolError(ErrorCode.WORKSPACE_MISMATCH, "recovery workspace rejected"))
+    client = FakeClient([
+        RestoreListResponse("workspace-a", (first,), (), 1, roster_token, captured_at),
+        page_two,
+        RestoreResultResponse("workspace-a", "attempt-a", (), ()),
+    ])
+    monkeypatch.setattr(cli, "_service_client", lambda: client)
+    stdin, stdout, stderr = streams("2\ny\n")
+    result = cli.run(["restore", "--backend", "capture", "--directory-only"], stdin, stdout, stderr)
+    assert client.requests[:2] == [RestoreListRequest(), RestoreListRequest("workspace-a", offset=1, roster_token=roster_token)]
+    if changed:
+        assert result == cli.EXIT_FAILURE
+        assert len(client.requests) == 2
+    else:
+        assert result == cli.EXIT_OK
+        assert captured_at in stdout.getvalue()
+        assert client.requests[-1] == RestoreExecuteRequest("workspace-a", ("item-b",), ())

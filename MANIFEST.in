@@ -2,3 +2,6 @@ include native/termrecall-nonblock.c
 include installer_probe.py
 include install.sh
 include cleanup_private_tree.py
+include docs/INSTALL.md
+include docs/acceptance/linux-mint-22.3.md
+recursive-include tests *.py

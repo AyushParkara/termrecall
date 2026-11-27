@@ -47,6 +47,8 @@ class CheckpointManager:
         start_delay: float = 0.250,
         deadline: float = 2.0,
         backoff: Sequence[float] = (0.25, 0.5, 1.0, 2.0),
+        *,
+        durable_generation: int = 0,
     ) -> None:
         if start_delay < 0 or deadline < 0:
             raise ValueError("checkpoint delays must be non-negative")
@@ -62,8 +64,8 @@ class CheckpointManager:
 
         self._condition = asyncio.Condition()
         self._changed = asyncio.Event()
-        self._dirty_generation = 0
-        self._durable_generation = 0
+        self._dirty_generation = durable_generation
+        self._durable_generation = durable_generation
         self._write_active = False
         self._last_error: str | None = None
         self._next_retry_at: float | None = None

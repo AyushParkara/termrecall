@@ -89,6 +89,7 @@ def test_enum_values_are_lowercase_schema_values() -> None:
     assert [member.value for member in OutcomeKind] == [
         "success",
         "warning",
+        "uncertain",
         "skip",
         "failure",
     ]

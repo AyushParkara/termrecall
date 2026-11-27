@@ -4,43 +4,55 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import inspect
 import os
+import shutil
 import socket
 import stat
 import struct
 import sys
+import time
+from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from termrecall.adapters.base import TerminalAdapter
-from termrecall.adapters.resume import build_resume_argv, find_resume_adapter
-from termrecall.classifier import _parse_one_simple_command
-from termrecall.sessions import find_sessions_for_cwd
-from termrecall.model import MAX_OUTCOME_MESSAGE_CHARS, Outcome, OutcomeKind, RestorationLevel
+from termrecall.adapters.registry import SUPPORTED_ADAPTERS
+from termrecall.model import (
+    MAX_ITEMS, MAX_OUTCOME_MESSAGE_CHARS, Outcome, OutcomeKind, RecoveryRecord,
+    RestorationLevel, TerminationKind,
+)
 from termrecall.paths import read_boot_id
-from termrecall.processes import ProcessProbe, identity_status
+from termrecall.processes import ProcessProbe, identity_status, shell_child_matches
+from termrecall.pi_capture import resolve_bound_pi
 from termrecall.protocol import (
     ERROR_MESSAGES,
     FALLBACK_ERROR_BYTES,
     MAX_MESSAGE_BYTES,
+    RESTORE_OPTIONS_PAGE_SIZE,
     ErrorCode,
     DiscardRequest,
     DiscardResponse,
     ErrorResponse,
     EventRequest,
     EventResponse,
+    PiSessionRequest,
     ProtocolError,
     RegisterRequest,
     RecoveryItemView,
-    RedactedDisplay,
     RegisterResponse,
+    ResponseEncodingError,
     RestoreExecuteRequest,
     RestoreListRequest,
     RestoreListResponse,
+    RestoreOptionView,
+    RestoreOptionsRequest,
+    RestoreOptionsResponse,
     RestoreResultResponse,
+    RestoreResultSummary,
     RestoreRetryRequest,
     OutcomeView,
     SafeExternalText,
@@ -53,13 +65,18 @@ from termrecall.protocol import (
 )
 from termrecall.recovery import (
     build_attempt,
+    captured_agent_tool,
     derive_attempt_id,
     reconcile,
     record_from_workspace,
+    resolve_directory,
+    reviewed_replay_display,
     safe_recovery_reason,
     workspace_from_record,
 )
-from termrecall.state import EngineState, apply_event, register_shell
+from termrecall.resume_selection import resume_catalog
+from termrecall.sessions import clean_preview, normalize_activity
+from termrecall.state import EngineState, apply_event, bind_pi_session, register_shell
 from termrecall.store import SnapshotStore
 
 _SOCKET_NAME = "service.sock"
@@ -365,6 +382,8 @@ class TermRecallServer:
                     (RestoreExecuteRequest, RestoreRetryRequest, DiscardRequest),
                 ):
                     response = await self._dispatch_workspace_operation(request)
+                elif isinstance(request, RestoreOptionsRequest):
+                    response = await self._restore_options(request)
                 else:
                     async with self._dispatch_lock:
                         response = await self._dispatch(
@@ -421,22 +440,59 @@ class TermRecallServer:
                 return await self._restore_retry(request)
             return await self._discard(request)
 
+    async def _accept_state(self, updated: EngineState) -> None:
+        await self.checkpoints.mark_dirty(updated.dirty_generation)
+        self.state = replace(updated, snapshot=replace(updated.snapshot, captured_at=time.time()))
+
     async def _dispatch(
         self, request: object, *, peer_pid: int | None = None
     ) -> object:
         if isinstance(request, RegisterRequest):
             try:
-                updated, capability = register_shell(
-                    self.state, request, peer_pid=peer_pid
-                )
+                previous = self.state.registrations.get(request.shell_id)
+                if previous is not None and previous.identity != request.identity:
+                    raise ValueError("shell identity changed")
+                if peer_pid is not None and peer_pid != request.identity.pid:
+                    if not shell_child_matches(peer_pid, request.identity, self.current_boot_id):
+                        raise ValueError("unrelated bridge")
+                state = self.state
+                if len(state.snapshot.shells) == MAX_ITEMS and not any(
+                    shell.shell_id == request.shell_id for shell in state.snapshot.shells
+                ):
+                    unresolved = await asyncio.to_thread(self.store.unresolved_snapshot, state.snapshot)
+                    retained = tuple(shell for shell in unresolved.shells
+                                     if shell.termination is not TerminationKind.EXPLICIT_EXIT)
+                    retained_ids = {shell.shell_id for shell in retained}
+                    registrations = {key: value for key, value in state.registrations.items() if key in retained_ids}
+                    state = replace(state, snapshot=replace(unresolved, shells=retained), registrations=registrations)
+                updated, capability = register_shell(state, request)
+            except OSError:
+                return _error(ErrorCode.PERSISTENCE_FAILED)
             except ValueError:
                 return _error(ErrorCode.INVALID_REQUEST)
-            await self.checkpoints.mark_dirty(updated.dirty_generation)
-            self.state = updated
+            await self._accept_state(updated)
             # Tell the bridge where to resume from so a reconnect cannot replay
             # already-accepted events (finding #11).
             resume_sequence = updated.registrations[request.shell_id].last_sequence
             return RegisterResponse(capability, resume_sequence)
+
+        if isinstance(request, PiSessionRequest):
+            # On same-boot restart the foreground application may report before
+            # Bash can send another event through its bridge. The saved shell
+            # identity is still subject to the same live process checks.
+            shell = next((shell for shell in self.state.snapshot.shells
+                          if shell.shell_id == request.shell_id), None)
+            if (peer_pid is None or shell is None or not shell_child_matches(
+                peer_pid, shell.identity, self.current_boot_id, foreground=True
+            )):
+                return _error(ErrorCode.UNAUTHORIZED)
+            try:
+                updated = bind_pi_session(self.state, request)
+            except ValueError:
+                return _error(ErrorCode.SEQUENCE_REJECTED)
+            if updated is not self.state:
+                await self._accept_state(updated)
+            return EventResponse(request.command_sequence)
 
         if isinstance(request, EventRequest):
             try:
@@ -448,8 +504,7 @@ class TermRecallServer:
                 if "registration" in message or "authority" in message or "identity" in message:
                     return _error(ErrorCode.UNAUTHORIZED)
                 return _error(ErrorCode.INVALID_REQUEST)
-            await self.checkpoints.mark_dirty(updated.dirty_generation)
-            self.state = updated
+            await self._accept_state(updated)
             return EventResponse(request.sequence)
 
         if isinstance(request, StatusRequest):
@@ -511,8 +566,11 @@ class TermRecallServer:
             record = await asyncio.to_thread(self.store.load_recovery)
             diagnostics: tuple[str, ...] = ()
             if record is None:
+                if request.workspace_id is not None:
+                    return _error(ErrorCode.WORKSPACE_MISMATCH)
+                snapshot = await asyncio.to_thread(self.store.unresolved_snapshot, self.state.snapshot)
                 workspace = reconcile(
-                    self.state.snapshot,
+                    snapshot,
                     self.current_boot_id,
                     self.process_probe,
                     self.home,
@@ -521,17 +579,20 @@ class TermRecallServer:
                     return RestoreListResponse(None, (), ())
                 diagnostics = workspace.diagnostics
                 if workspace.items:
-                    candidate = record_from_workspace(workspace, self.state.snapshot)
+                    candidate = record_from_workspace(workspace, snapshot)
                     await asyncio.to_thread(self.store.write_recovery, candidate)
                     record = await asyncio.to_thread(self.store.load_recovery)
                 else:
                     return RestoreListResponse(None, (), tuple(SafeExternalText.sanitize(item) for item in diagnostics))
             if record is None:
                 return RestoreListResponse(None, (), ())
+            retry_choices = {}
+            uncertain_attempts = self._uncertain_attempts(record)
             if request.workspace_id is not None:
                 mismatch = self._validate_workspace(record, request.workspace_id)
                 if mismatch is not None:
                     return mismatch
+            if request.attempt_id is not None:
                 source = next(
                     (
                         attempt
@@ -542,10 +603,11 @@ class TermRecallServer:
                 )
                 if source is None:
                     return _error(ErrorCode.ATTEMPT_MISMATCH)
+                retry_choices = dict(source.resume_choices)
                 included_ids = {
                     outcome.item_id
                     for outcome in source.outcomes
-                    if outcome.kind in (OutcomeKind.SKIP, OutcomeKind.FAILURE)
+                    if outcome.kind in (OutcomeKind.SKIP, OutcomeKind.FAILURE, OutcomeKind.UNCERTAIN)
                     and outcome.item_id not in record.completed_item_ids
                 }
                 if not included_ids:
@@ -556,15 +618,93 @@ class TermRecallServer:
                     for item in record.items
                     if item.item_id not in record.completed_item_ids
                 }
-            workspace = workspace_from_record(record, self.home)
-            views = tuple(
-                self._recovery_view(item)
-                for item in workspace.items
-                if item.item_id in included_ids
+            if not included_ids:
+                return RestoreListResponse(None, (), ())
+            revision = (
+                record.workspace_id, record.source_generation, record.created_at, request.attempt_id,
+                sorted(included_ids), sorted(uncertain_attempts.items()), sorted(retry_choices.items()),
             )
-            return RestoreListResponse(record.workspace_id, views, tuple(SafeExternalText.sanitize(item) for item in diagnostics))
+            roster_token = hashlib.sha256(repr(revision).encode()).hexdigest()[:32]
+            if request.offset and (request.roster_token != roster_token or request.offset >= len(included_ids)):
+                return _error(ErrorCode.WORKSPACE_MISMATCH)
+            workspace = workspace_from_record(record, self.home)
+            page_items = [item for item in workspace.items if item.item_id in included_ids][request.offset:request.offset + 32]
+            supports_native_argv = getattr(self.adapter, "supports_native_argv", False)
+            views = tuple(
+                replace(
+                    self._recovery_view(item, self.home, supports_native_argv=supports_native_argv),
+                    retry_resume_key=retry_choices.get(item.item_id, ""),
+                    launch_uncertain=item.item_id in uncertain_attempts,
+                    uncertain_attempt_id=uncertain_attempts.get(item.item_id),
+                )
+                for item in page_items
+            )
+            safe_diagnostics = tuple(SafeExternalText.sanitize(item) for item in diagnostics)
+            captured_at = normalize_activity(record.created_at)
+            while True:
+                next_offset = request.offset + len(views)
+                more = next_offset < len(included_ids)
+                response = RestoreListResponse(
+                    record.workspace_id, views, safe_diagnostics,
+                    next_offset if more else None, roster_token if more or request.offset else None, captured_at,
+                )
+                try:
+                    encode_response(response)
+                except ResponseEncodingError:
+                    if len(views) <= 1:
+                        raise
+                    views = views[:len(views) // 2]
+                else:
+                    return response
         except (OSError, ValueError):
             return _error(ErrorCode.PERSISTENCE_FAILED)
+
+    async def _restore_options(self, request: RestoreOptionsRequest) -> object:
+        try:
+            record = await asyncio.to_thread(self.store.load_recovery)
+        except (OSError, ValueError):
+            return _error(ErrorCode.PERSISTENCE_FAILED)
+        mismatch = self._validate_workspace(record, request.workspace_id)
+        if mismatch is not None:
+            return mismatch
+        assert record is not None
+        item = next((item for item in record.items if item.item_id == request.item_id), None)
+        if (item is None or item.item_id in record.completed_item_ids
+                or item.shell.adapter not in SUPPORTED_ADAPTERS):
+            return _error(ErrorCode.UNKNOWN_ITEM)
+        tool = captured_agent_tool(item.shell.command)
+        directory, directory_warning = resolve_directory(Path(item.shell.cwd), self.home)
+        if not tool or directory_warning:
+            return _error(ErrorCode.UNKNOWN_ITEM)
+
+        preferred = None
+        if request.attempt_id is not None:
+            source = next((attempt for attempt in record.attempts if attempt.attempt_id == request.attempt_id), None)
+            if source is None or not any(
+                outcome.item_id == item.item_id
+                and outcome.kind in (OutcomeKind.SKIP, OutcomeKind.FAILURE, OutcomeKind.UNCERTAIN)
+                for outcome in source.outcomes
+            ):
+                return _error(ErrorCode.ATTEMPT_MISMATCH)
+            preferred = dict(source.resume_choices).get(item.item_id)
+            if preferred is None:
+                return RestoreOptionsResponse(tool, str(directory), ())
+
+        if shutil.which(tool) is None:
+            return RestoreOptionsResponse(tool, str(directory), ())
+        choices = await asyncio.to_thread(resume_catalog, tool, directory, self.home)
+        if preferred is not None:
+            page = [(preferred, choices[preferred])] if preferred in choices else []
+            next_offset = None
+        else:
+            end = request.offset + RESTORE_OPTIONS_PAGE_SIZE
+            page = list(choices.items())[request.offset:end]
+            next_offset = end if end < len(choices) else None
+        options = []
+        for token, entry in page:
+            text = "".join(char if char.isprintable() else " " for char in entry.title or entry.summary)
+            options.append(RestoreOptionView(token, entry.session_id, clean_preview(text), entry.last_activity))
+        return RestoreOptionsResponse(tool, str(directory), tuple(options), next_offset)
 
     async def _restore_execute(self, request: RestoreExecuteRequest) -> object:
         async with self._dispatch_lock:
@@ -582,6 +722,10 @@ class TermRecallServer:
                 return _error(ErrorCode.UNKNOWN_ITEM)
             if not set(request.approved_item_ids) <= set(selected):
                 return _error(ErrorCode.UNKNOWN_ITEM)
+            if not {item_id for item_id, _ in request.resume_choices} <= set(request.approved_item_ids):
+                return _error(ErrorCode.UNKNOWN_ITEM)
+            if self._uncertain_attempts(record).keys() & selected:
+                return _error(ErrorCode.CONFIRM_UNCERTAIN)
             effective = tuple(
                 item_id
                 for item_id in selected
@@ -595,6 +739,7 @@ class TermRecallServer:
                     record,
                     selected,
                     tuple(request.approved_item_ids),
+                    request.resume_choices,
                 )
                 if prior is None:
                     return _error(ErrorCode.UNKNOWN_ITEM)
@@ -613,7 +758,10 @@ class TermRecallServer:
                     if outcome.item_id in set(selected)
                 )
                 return self._result(record, prior.attempt_id, outcomes)
-        return await self._run_attempt(record, effective, effective_approved)
+        return await self._run_attempt(
+            record, effective, effective_approved,
+            resume_choices=tuple(choice for choice in request.resume_choices if choice[0] in effective_approved),
+        )
 
     async def _restore_retry(self, request: RestoreRetryRequest) -> object:
         async with self._dispatch_lock:
@@ -638,21 +786,29 @@ class TermRecallServer:
             retryable = tuple(
                 outcome.item_id
                 for outcome in source.outcomes
-                if outcome.kind in (OutcomeKind.SKIP, OutcomeKind.FAILURE)
+                if outcome.kind in (OutcomeKind.SKIP, OutcomeKind.FAILURE, OutcomeKind.UNCERTAIN)
                 and outcome.item_id not in record.completed_item_ids
             )
             if not set(request.approved_item_ids) <= set(retryable):
                 return _error(ErrorCode.UNKNOWN_ITEM)
+            if not {item_id for item_id, _ in request.resume_choices} <= set(request.approved_item_ids):
+                return _error(ErrorCode.UNKNOWN_ITEM)
             if not retryable:
                 return _error(ErrorCode.ATTEMPT_MISMATCH)
+            if not request.confirm_uncertain and self._uncertain_attempts(record).keys() & retryable:
+                return _error(ErrorCode.CONFIRM_UNCERTAIN)
+            approved = frozenset(request.approved_item_ids)
+            choices = {item_id: token for item_id, token in source.resume_choices if item_id in approved}
+            choices.update(request.resume_choices)
         return await self._run_attempt(
             record,
             retryable,
-            frozenset(request.approved_item_ids),
+            approved,
             source_attempt_id=request.attempt_id,
+            resume_choices=tuple(choices.items()),
         )
 
-    def _matching_attempt(self, record, selected, approved):
+    def _matching_attempt(self, record, selected, approved, resume_choices=()):
         if self.adapter is None:
             return None
         expected_id = derive_attempt_id(
@@ -660,6 +816,7 @@ class TermRecallServer:
             selected,
             frozenset(approved),
             self.adapter,
+            resume_choices=resume_choices,
         )
         return next(
             (
@@ -672,7 +829,15 @@ class TermRecallServer:
             None,
         )
 
-    async def _run_attempt(self, record, selected, approved, *, source_attempt_id=None) -> object:
+    @staticmethod
+    def _uncertain_attempts(record: RecoveryRecord) -> dict[str, str]:
+        latest = {
+            outcome.item_id: (outcome.kind, attempt.attempt_id)
+            for attempt in record.attempts for outcome in attempt.outcomes
+        }
+        return {item_id: attempt_id for item_id, (kind, attempt_id) in latest.items() if kind is OutcomeKind.UNCERTAIN}
+
+    async def _run_attempt(self, record, selected, approved, *, source_attempt_id=None, resume_choices=()) -> object:
         if self.adapter is None:
             return _error(ErrorCode.ADAPTER_UNAVAILABLE)
         try:
@@ -690,7 +855,9 @@ class TermRecallServer:
                 self.adapter,
                 source_attempt_id=source_attempt_id,
                 home=self.home,
+                resume_choices=resume_choices,
             )
+            await asyncio.to_thread(self.store.begin_attempt, attempt)
             raw_outcomes = tuple(await asyncio.to_thread(self.adapter.execute, actions, attempt.attempt_id))
             expected = set(selected)
             outcome_ids = [outcome.item_id for outcome in raw_outcomes]
@@ -747,45 +914,13 @@ class TermRecallServer:
         return None
 
     @staticmethod
-    def _recovery_view(item) -> RecoveryItemView:
+    def _recovery_view(item, home: Path | None = None, *, supports_native_argv: bool = False) -> RecoveryItemView:
         command = item.shell.command
-        display = None
-        if command is not None and item.replay_eligible:
-            display = RedactedDisplay.from_command_record(command)
-        # Resolve the resume plan server-side (single source of truth) so the
-        # client UI displays what will actually run, not a client-recomputed
-        # guess.  Empty when the stored command is not a resume-capable tool.
-        resume_command = ""
-        resume_summary = ""
-        resume_session_count = 0
-        # Use the stored executable text when available.  For commands that
-        # were correctly classified UNSAFE, executable is intentionally None,
-        # but display still contains the bounded original text; a recognized
-        # agent launch can still be resumed safely through its native command.
-        if command is not None and command.active:
-            try:
-                command_text = command.executable or command.display
-                parsed = _parse_one_simple_command(command_text)
-                executable = parsed.executable
-            except ValueError:
-                executable = ""
-            match = find_resume_adapter(executable) if executable else None
-            if match is not None:
-                cwd = str(item.directory) if item.directory else str(item.shell.cwd)
-                try:
-                    matches = find_sessions_for_cwd(cwd)
-                    matches = [session for session in matches if session.tool == executable]
-                    session_id = matches[0].session_id if matches else None
-                    if matches:
-                        resume_summary = matches[0].summary
-                        resume_session_count = len(matches)
-                except (OSError, ValueError, KeyError):
-                    session_id = None
-                try:
-                    resume_argv = build_resume_argv(match, session_id)
-                    resume_command = " ".join(resume_argv)
-                except ValueError:
-                    resume_command = ""
+        display = reviewed_replay_display(command) if item.replay_eligible else None
+        agent_tool = captured_agent_tool(command)
+        native = ()
+        if supports_native_argv and agent_tool == "pi" and item.shell.adapter == "gnome-terminal" and not item.directory_warning:
+            native = resolve_bound_pi(item.shell.pi_binding, home or Path.home())
         return RecoveryItemView(
             item.item_id,
             item.shell.shell_id,
@@ -794,24 +929,43 @@ class TermRecallServer:
             str(item.directory),
             None if item.directory_warning is None else SafeExternalText.sanitize(item.directory_warning),
             display,
-            item.replay_eligible,
-            resume_command,
-            resume_summary,
-            resume_session_count,
+            display is not None,
+            "",
+            "",
+            int(bool(native)),
+            item.shell.pi_binding.session_id if native else "",
+            agent_tool,
         )
+
+    @staticmethod
+    def _outcome_text(outcome: Outcome) -> SafeExternalText:
+        if outcome.kind is OutcomeKind.UNCERTAIN:
+            return SafeExternalText.catalog("launch status uncertain")
+        if outcome.kind is OutcomeKind.FAILURE:
+            return SafeExternalText.catalog("terminal launch failed")
+        try:
+            return SafeExternalText.catalog(outcome.message)
+        except ValueError:
+            return SafeExternalText.sanitize(outcome.message)
 
     @staticmethod
     def _result(record, attempt_id: str, outcomes) -> RestoreResultResponse:
         views = tuple(
-            OutcomeView(
-                outcome.item_id,
-                outcome.kind,
-                SafeExternalText.catalog(outcome.message) if outcome.message in {"restored"} else SafeExternalText.sanitize(outcome.message),
-            )
+            OutcomeView(outcome.item_id, outcome.kind, TermRecallServer._outcome_text(outcome))
             for outcome in outcomes
         )
         remaining = tuple(item.item_id for item in record.items if item.item_id not in record.completed_item_ids)
-        return RestoreResultResponse(record.workspace_id, attempt_id, views, remaining)
+        response = RestoreResultResponse(record.workspace_id, attempt_id, views, remaining)
+        try:
+            encode_response(response)
+        except ResponseEncodingError:
+            counts = Counter(outcome.kind for outcome in views)
+            summary = RestoreResultSummary(
+                counts[OutcomeKind.SUCCESS], counts[OutcomeKind.WARNING], counts[OutcomeKind.SKIP],
+                counts[OutcomeKind.FAILURE], counts[OutcomeKind.UNCERTAIN], len(remaining),
+            )
+            return RestoreResultResponse(record.workspace_id, attempt_id, (), (), summary)
+        return response
 
     @staticmethod
     def _open_runtime_directory(path: Path) -> int:
