@@ -1,21 +1,35 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+"""Konsole adapter.
+
+Not verified on a real desktop (konsole was not installed when this was written).
+Konsole's `-e` takes every remaining argument as the command, so one invocation
+cannot describe several tabs with their own commands, and `--new-tab` joins an
+already-running window rather than a window this restore created. Each item is
+therefore launched as its own window; no grouping is claimed.
+"""
+
 from __future__ import annotations
 
-import shlex
 import subprocess
 from collections.abc import Callable, Sequence
 
+from termrecall.adapters._launch import (
+    all_unavailable,
+    execute_actions,
+    level_for,
+    preflight,
+    unavailable,
+)
 from termrecall.adapters.base import (
     AdapterCapabilities,
     LaunchAction,
     LaunchItem,
     _COMMAND_WRAPPER,
 )
-from termrecall.model import Outcome, OutcomeKind, RestorationLevel
+from termrecall.model import Outcome
 
-_GROUPING_WARNING = "grouping unsupported"
-_UNAVAILABLE_WARNING = "terminal executable unavailable"
+_SEPARATE_WINDOWS_WARNING = "konsole: opened in separate windows (no verified multi-tab launch)"
 # Konsole launch must return promptly so restore requests cannot hang forever.
 DEFAULT_LAUNCH_TIMEOUT = 10.0
 
@@ -44,93 +58,37 @@ class KonsoleAdapter:
 
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
-            tabs=True,
+            tabs=False,
             directories=True,
             windows=False,
             panes=False,
             scrollback=False,
             command_launch=True,
-            deterministic_grouping=True,
+            deterministic_grouping=False,
         )
 
     def plan(self, items: Sequence[LaunchItem]) -> Sequence[LaunchAction]:
         executable = self._which("konsole")
         if executable is None:
-            return tuple(
-                LaunchAction((item.item_id,), (), RestorationLevel.UNAVAILABLE, (_UNAVAILABLE_WARNING,))
-                for item in items
-            )
-        item_ids: list[str] = []
-        argv: list[str] = [executable]
-        levels: set[RestorationLevel] = set()
-        missing: list[str] = []
-        for index, item in enumerate(items):
-            if not item.cwd.is_absolute() or not item.cwd.is_dir():
-                missing.append(item.item_id)
+            return all_unavailable(items)
+        actions: list[LaunchAction] = []
+        for item in items:
+            command, error = preflight(self._which, item)
+            if error:
+                actions.append(unavailable(item.item_id, error))
                 continue
-            if index > 0:
-                argv.append("--new-tab")
-            argv += ("--workdir", str(item.cwd))
-            if item.approved_command is not None:
-                argv += ("-e", "bash", "-c", _COMMAND_WRAPPER, "bash", *shlex.split(item.approved_command))
-                levels.add(RestorationLevel.RECONSTRUCTED)
-            else:
-                levels.add(RestorationLevel.PARTIAL)
-            item_ids.append(item.item_id)
-        if not item_ids:
-            return tuple(
-                LaunchAction((iid,), (), RestorationLevel.UNAVAILABLE, (_UNAVAILABLE_WARNING,))
-                for iid in (missing or [i.item_id for i in items])
-            )
-        level = (
-            RestorationLevel.RECONSTRUCTED if RestorationLevel.RECONSTRUCTED in levels
-            else RestorationLevel.PARTIAL if RestorationLevel.PARTIAL in levels
-            else RestorationLevel.UNAVAILABLE
-        )
-        warnings = () if not missing else tuple(f"{iid}: directory unavailable" for iid in missing)
-        return (LaunchAction(tuple(item_ids), tuple(argv), level, warnings),)
+            argv: tuple[str, ...] = (executable, "--workdir", str(item.cwd))
+            if command:
+                argv += ("-e", "bash", "-c", _COMMAND_WRAPPER, "bash", *command)
+            note = (_SEPARATE_WINDOWS_WARNING,) if len(items) > 1 else ()
+            actions.append(LaunchAction((item.item_id,), argv, level_for(command), note))
+        return tuple(actions)
+
     def execute(
         self, actions: Sequence[LaunchAction], attempt_id: str
     ) -> Sequence[Outcome]:
         del attempt_id
-        outcomes: list[Outcome] = []
-        for action in actions:
-            if not action.argv:
-                outcomes.extend(
-                    Outcome(item_id, OutcomeKind.SKIP, f"{item_id}: terminal unavailable")
-                    for item_id in action.item_ids
-                )
-                continue
-            try:
-                result = self._run(action.argv)
-            except FileNotFoundError:
-                outcomes.extend(
-                    Outcome(item_id, OutcomeKind.SKIP, f"{item_id}: terminal unavailable")
-                    for item_id in action.item_ids
-                )
-                continue
-            except subprocess.TimeoutExpired:
-                outcomes.extend(
-                    Outcome(
-                        item_id,
-                        OutcomeKind.FAILURE,
-                        f"{item_id}: terminal launch timed out; retryable",
-                    )
-                    for item_id in action.item_ids
-                )
-                continue
-
-            kind = OutcomeKind.SUCCESS if result.returncode == 0 else OutcomeKind.FAILURE
-            message = (
-                "terminal launch succeeded"
-                if result.returncode == 0
-                else f"terminal launch failed with status {result.returncode}"
-            )
-            outcomes.extend(
-                Outcome(item_id, kind, f"{item_id}: {message}")
-                for item_id in action.item_ids
-            )
-        return tuple(outcomes)
+        return execute_actions(actions, lambda action: self._run(action.argv))
 
     def _run(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
         if self._runner is not None:

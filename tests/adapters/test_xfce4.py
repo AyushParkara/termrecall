@@ -1,3 +1,4 @@
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -63,17 +64,12 @@ def test_approved_command_is_positional_data_in_fixed_wrapper(tmp_path: Path) ->
         EXECUTABLE,
         "--window",
         f"--working-directory={tmp_path}",
-        "--hold",
-        "bash",
-        "-c",
-        WRAPPER,
-        "bash",
-        "printf",
-        "%s",
-        "$HOME; still data",
-        "printf",
-        "done",
+        "--command=" + shlex.join(
+            ("bash", "-c", WRAPPER, "bash", "printf", "%s", "$HOME; still data", "printf", "done")
+        ),
     )
+    # --command is a single per-tab option; -x would swallow later --tab options.
+    assert "-x" not in action.argv
     # The approved command is never interpolated into the wrapper script; its
     # tokens are passed as positional argv that ``exec "$@"`` runs directly.
     assert command not in WRAPPER
@@ -235,3 +231,57 @@ def test_execute_uses_subprocess_run_with_shell_disabled(
 def test_rejects_non_positive_launch_timeout() -> None:
     with pytest.raises(ValueError, match="launch timeout must be positive"):
         Xfce4TerminalAdapter(lambda _: EXECUTABLE, launch_timeout=0)
+
+
+def test_each_tab_has_its_own_command_and_only_the_first_opens_a_window(tmp_path: Path) -> None:
+    action = adapter_with_executable().plan(
+        [LaunchItem("a", tmp_path, "python3 -m http.server"), LaunchItem("b", tmp_path, "npm run dev")]
+    )[0]
+
+    assert action.argv.count("--window") == 1
+    assert action.argv.index("--window") < action.argv.index("--tab")
+    assert [arg for arg in action.argv if arg.startswith("--command=")] == [
+        "--command=" + shlex.join(("bash", "-c", WRAPPER, "bash", "python3", "-m", "http.server")),
+        "--command=" + shlex.join(("bash", "-c", WRAPPER, "bash", "npm", "run", "dev")),
+    ]
+
+
+def test_first_launchable_item_opens_the_window_when_an_earlier_item_is_skipped(tmp_path: Path) -> None:
+    actions = adapter_with_executable().plan(
+        [LaunchItem("gone", Path("/definitely/missing/xfce"), None), LaunchItem("b", tmp_path, None)]
+    )
+
+    assert [action.item_ids for action in actions] == [("gone",), ("b",)]
+    assert actions[0].argv == () and actions[0].warnings == ("directory unavailable",)
+    assert actions[1].argv == (EXECUTABLE, "--window", f"--working-directory={tmp_path}")
+
+
+def test_skipped_items_get_ordered_per_item_outcomes(tmp_path: Path) -> None:
+    def runner(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    adapter = adapter_with_executable(runner)
+    items = [
+        LaunchItem("a", tmp_path, None),
+        LaunchItem("gone", Path("/definitely/missing/xfce"), None),
+        LaunchItem("bad", tmp_path, "echo 'unterminated"),
+        LaunchItem("b", tmp_path, None),
+    ]
+    outcomes = adapter.execute(adapter.plan(items), "attempt-a")
+
+    # Launchable items share one action (placed at the first one's position).
+    assert [(o.item_id, o.kind) for o in outcomes] == [
+        ("a", OutcomeKind.SUCCESS),
+        ("b", OutcomeKind.SUCCESS),
+        ("gone", OutcomeKind.SKIP),
+        ("bad", OutcomeKind.SKIP),
+    ]
+    assert "directory unavailable" in next(o for o in outcomes if o.item_id == "gone").message
+
+
+def test_missing_command_executable_is_preflighted(tmp_path: Path) -> None:
+    adapter = Xfce4TerminalAdapter(lambda name: EXECUTABLE if name == "xfce4-terminal" else None)
+    action = adapter.plan([LaunchItem("a", tmp_path, "no-such-tool --x")])[0]
+
+    assert action.argv == ()
+    assert action.warnings == ("command executable unavailable",)

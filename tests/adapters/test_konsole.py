@@ -38,10 +38,11 @@ def test_detect_uses_injected_executable_resolver() -> None:
     assert not KonsoleAdapter(lambda _: None).detect()
 
 
-def test_capabilities_claim_grouping_supported() -> None:
+def test_capabilities_do_not_claim_grouping() -> None:
     caps = adapter_with_executable().capabilities()
-    assert caps.tabs and caps.directories and caps.command_launch
-    assert caps.deterministic_grouping is True
+    assert caps.directories and caps.command_launch
+    assert caps.tabs is False
+    assert caps.deterministic_grouping is False
 
 
 def test_interactive_plan_groups_into_single_window(tmp_path: Path) -> None:
@@ -56,16 +57,14 @@ def test_interactive_plan_groups_into_single_window(tmp_path: Path) -> None:
     assert action.warnings == ()
 
 
-def test_interactive_plan_groups_multiple_items_with_new_tab(tmp_path: Path) -> None:
+def test_multiple_items_open_separate_windows_because_e_swallows_later_options(tmp_path: Path) -> None:
     actions = adapter_with_executable().plan(
-        [LaunchItem("a", tmp_path, None), LaunchItem("b", tmp_path, None)]
+        [LaunchItem("a", tmp_path, "npm run dev"), LaunchItem("b", tmp_path, None)]
     )
-    assert len(actions) == 1
-    action = actions[0]
-    assert action.item_ids == ("a", "b")
-    # First item: --workdir; second item: --new-tab --workdir
-    assert action.argv.count("--new-tab") == 1
-    assert action.argv.count("--workdir") == 2
+    assert [action.item_ids for action in actions] == [("a",), ("b",)]
+    assert all("--new-tab" not in action.argv for action in actions)
+    assert actions[0].argv[-1] == "dev" and actions[1].argv == (EXECUTABLE, "--workdir", str(tmp_path))
+    assert all("separate windows" in action.warnings[0] for action in actions)
 
 
 def test_approved_command_is_positional_data_in_fixed_wrapper(tmp_path: Path) -> None:
@@ -95,16 +94,15 @@ def test_approved_command_is_positional_data_in_fixed_wrapper(tmp_path: Path) ->
     assert action.level is RestorationLevel.RECONSTRUCTED
 
 
-def test_distinct_commands_grouped_into_single_window(tmp_path: Path) -> None:
-    actions = adapter_with_executable().plan(
-        [
-            LaunchItem("a", tmp_path, "python3 -m http.server"),
-            LaunchItem("b", tmp_path, "npm run dev"),
-        ]
+def test_unlaunchable_item_gets_its_own_skip_outcome(tmp_path: Path) -> None:
+    def runner(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    adapter = adapter_with_executable(runner)
+    outcomes = adapter.execute(
+        adapter.plan([LaunchItem("gone", Path("relative"), None), LaunchItem("b", tmp_path, None)]), "attempt-a"
     )
-    assert len(actions) == 1
-    assert actions[0].item_ids == ("a", "b")
-    assert "grouping unsupported" not in str(actions[0].warnings)
+    assert [(o.item_id, o.kind) for o in outcomes] == [("gone", OutcomeKind.SKIP), ("b", OutcomeKind.SUCCESS)]
 
 
 @pytest.mark.parametrize("cwd", [Path("relative"), Path("/definitely/missing/task-11")])

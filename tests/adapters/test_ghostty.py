@@ -180,9 +180,10 @@ def test_execute_skips_preplanned_unavailable_action(tmp_path: Path) -> None:
     assert "unavailable" in outcome.message
 
 
-def test_execute_maps_timeout_to_retryable_failure(tmp_path: Path) -> None:
+def test_execute_maps_timeout_to_uncertain_not_retryable(tmp_path: Path) -> None:
+    # The ghostty launcher is the application process: still running means the
+    # window is probably open, so a retry would open a second one.
     secret = "SECRET_COMMAND_BODY"
-
     received: list[float] = []
 
     def runner(argv, **kwargs):
@@ -193,9 +194,9 @@ def test_execute_maps_timeout_to_retryable_failure(tmp_path: Path) -> None:
     action = adapter.plan([LaunchItem("item-a", tmp_path, secret)])[0]
     outcome = adapter.execute([action], "attempt-a")[0]
 
-    assert outcome.kind is OutcomeKind.FAILURE
+    assert outcome.kind is OutcomeKind.UNCERTAIN
     assert "item-a" in outcome.message
-    assert "timed out" in outcome.message
+    assert "retry" not in outcome.message
     assert secret not in outcome.message
     assert received == [0.01]
 
@@ -229,3 +230,33 @@ def test_execute_message_identifies_item_without_exposing_command(tmp_path: Path
     assert outcome.kind is OutcomeKind.SUCCESS
     assert "item-a" in outcome.message
     assert secret not in outcome.message
+
+
+def test_launcher_still_running_after_timeout_is_not_killed() -> None:
+    import os
+    import signal
+    import sys
+    import time
+
+    from termrecall.adapters._launch import run_foreground_launcher
+
+    marker = "termrecall-ghostty-test-sleeper"
+    argv = (sys.executable, "-c", f"import time; time.sleep(30)  # {marker}")
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_foreground_launcher(argv, 0.2, None)
+    assert time.monotonic() - started < 5
+    pids: list[int] = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        try:
+            if marker.encode() in open(f"/proc/{name}/cmdline", "rb").read():
+                pids.append(int(name))
+        except OSError:  # the process exited while we were scanning
+            continue
+    try:
+        assert pids, "the launcher must survive the timeout (killing it would close the window)"
+    finally:
+        for pid in pids:
+            os.kill(pid, signal.SIGKILL)

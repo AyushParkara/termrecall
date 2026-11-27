@@ -1,31 +1,55 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+"""Kitty adapter (verified on kitty 0.32.2, X11, with other kitty windows open).
+
+All launchable items open as tabs of ONE new OS window, described by a kitty
+session read from stdin (`--session -`), so no file is left behind. `--detach`
+is required: without it the `kitty` process stays in the foreground while the
+window is open, and `subprocess.run` would kill the window when the timeout
+expires.
+"""
+
 from __future__ import annotations
-
-import shlex
-
-
-def _shell_escape(token: str) -> str:
-    return "'" + token.replace("'", "'\\''") + "'"
 
 import subprocess
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
+from termrecall.adapters._launch import (
+    all_unavailable,
+    execute_actions,
+    level_for,
+    preflight,
+    unavailable,
+)
 from termrecall.adapters.base import (
     AdapterCapabilities,
     LaunchAction,
     LaunchItem,
     _COMMAND_WRAPPER,
 )
-from termrecall.model import Outcome, OutcomeKind, RestorationLevel
+from termrecall.model import Outcome, RestorationLevel
 
-_GROUPING_WARNING = "grouping unsupported"
-_UNAVAILABLE_WARNING = "terminal executable unavailable"
 # Kitty launch must return promptly so restore requests cannot hang forever.
 DEFAULT_LAUNCH_TIMEOUT = 10.0
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 Resolver = Callable[[str], str | None]
+
+
+def _shell_escape(token: str) -> str:
+    return "'" + token.replace("'", "'\\''") + "'"
+
+
+def _session_directory(path: str) -> str:
+    # Kitty expands $VAR in session lines (`$$` is a literal dollar) and strips
+    # surrounding whitespace.
+    return path.replace("$", "$$")
+
+
+@dataclass(frozen=True, slots=True)
+class _KittyLaunchAction(LaunchAction):
+    session: str
 
 
 class KittyAdapter:
@@ -49,7 +73,7 @@ class KittyAdapter:
 
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
-            tabs=False,
+            tabs=True,
             directories=True,
             windows=False,
             panes=False,
@@ -61,98 +85,49 @@ class KittyAdapter:
     def plan(self, items: Sequence[LaunchItem]) -> Sequence[LaunchAction]:
         executable = self._which("kitty")
         if executable is None:
-            return tuple(
-                LaunchAction((item.item_id,), (), RestorationLevel.UNAVAILABLE, (_UNAVAILABLE_WARNING,))
-                for item in items
-            )
-        # Group all items into ONE kitty window with N tabs via a session file.
-        # kitty session format: each ``new_tab`` opens a tab in the window;
-        # ``cd`` sets the tab's cwd; ``launch`` runs the command.
-        import os, tempfile
-        item_ids: list[str] = []
-        levels: set[RestorationLevel] = set()
-        missing: list[str] = []
+            return all_unavailable(items)
+        actions: dict[int, LaunchAction] = {}
         lines: list[str] = []
-        for item in items:
-            if not item.cwd.is_absolute() or not item.cwd.is_dir():
-                missing.append(item.item_id)
+        item_ids: list[str] = []
+        levels: list[RestorationLevel] = []
+        first_position: int | None = None
+        for position, item in enumerate(items):
+            command, error = preflight(self._which, item)
+            if not error and str(item.cwd) != str(item.cwd).strip():
+                error = "directory unavailable"
+            if error:
+                actions[position] = unavailable(item.item_id, error)
                 continue
-            lines.append("new_tab")
-            lines.append(f"cd {item.cwd}")
-            if item.approved_command is not None:
-                cmd = " ".join(_shell_escape(t) for t in shlex.split(item.approved_command))
-                lines.append(f"launch bash -c {_COMMAND_WRAPPER!r} bash {cmd}")
-                levels.add(RestorationLevel.RECONSTRUCTED)
-            else:
-                levels.add(RestorationLevel.PARTIAL)
+            if first_position is None:
+                first_position = position
+            lines += ("new_tab", f"cd {_session_directory(str(item.cwd))}")
+            if command:
+                tokens = ("bash", "-c", _COMMAND_WRAPPER, "bash", *command)
+                lines.append("launch " + " ".join(_shell_escape(token) for token in tokens))
             item_ids.append(item.item_id)
-        if not item_ids:
-            return tuple(
-                LaunchAction((iid,), (), RestorationLevel.UNAVAILABLE, (_UNAVAILABLE_WARNING,))
-                for iid in (missing or [i.item_id for i in items])
+            levels.append(level_for(command))
+        if first_position is not None:
+            level = RestorationLevel.RECONSTRUCTED if RestorationLevel.RECONSTRUCTED in levels else RestorationLevel.PARTIAL
+            actions[first_position] = _KittyLaunchAction(
+                tuple(item_ids), (executable, "--detach", "--session", "-"), level, (), "\n".join(lines) + "\n",
             )
-        fd, session_path = tempfile.mkstemp(prefix="termrecall-kitty-", suffix=".session")
-        with os.fdopen(fd, "w") as handle:
-            handle.write("\n".join(lines) + "\n")
-        level = (
-            RestorationLevel.RECONSTRUCTED if RestorationLevel.RECONSTRUCTED in levels
-            else RestorationLevel.PARTIAL if RestorationLevel.PARTIAL in levels
-            else RestorationLevel.UNAVAILABLE
-        )
-        warnings = () if not missing else tuple(f"{iid}: directory unavailable" for iid in missing)
-        argv = (executable, "--session", session_path)
-        return (LaunchAction(tuple(item_ids), argv, level, warnings),)
+        return tuple(actions[position] for position in sorted(actions))
 
     def execute(
         self, actions: Sequence[LaunchAction], attempt_id: str
     ) -> Sequence[Outcome]:
         del attempt_id
-        outcomes: list[Outcome] = []
-        for action in actions:
-            if not action.argv:
-                outcomes.extend(
-                    Outcome(item_id, OutcomeKind.SKIP, f"{item_id}: terminal unavailable")
-                    for item_id in action.item_ids
-                )
-                continue
-            try:
-                result = self._run(action.argv)
-            except FileNotFoundError:
-                outcomes.extend(
-                    Outcome(item_id, OutcomeKind.SKIP, f"{item_id}: terminal unavailable")
-                    for item_id in action.item_ids
-                )
-                continue
-            except subprocess.TimeoutExpired:
-                outcomes.extend(
-                    Outcome(
-                        item_id,
-                        OutcomeKind.FAILURE,
-                        f"{item_id}: terminal launch timed out; retryable",
-                    )
-                    for item_id in action.item_ids
-                )
-                continue
+        return execute_actions(actions, self._run)
 
-            kind = OutcomeKind.SUCCESS if result.returncode == 0 else OutcomeKind.FAILURE
-            message = (
-                "terminal launch succeeded"
-                if result.returncode == 0
-                else f"terminal launch failed with status {result.returncode}"
-            )
-            outcomes.extend(
-                Outcome(item_id, kind, f"{item_id}: {message}")
-                for item_id in action.item_ids
-            )
-        return tuple(outcomes)
-
-    def _run(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    def _run(self, action: LaunchAction) -> subprocess.CompletedProcess[str]:
+        session = action.session if isinstance(action, _KittyLaunchAction) else ""
         if self._runner is not None:
-            return self._runner(argv, timeout=self._launch_timeout)
+            return self._runner(action.argv, timeout=self._launch_timeout, input=session)
         return subprocess.run(
-            argv,
+            action.argv,
             shell=False,
             text=True,
             capture_output=True,
             timeout=self._launch_timeout,
+            input=session,
         )
