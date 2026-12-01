@@ -11,6 +11,10 @@ Search or select > pi yesterday api_scraping
 Search or select > 1,2
 ```
 
+For a desktop window with search, checkboxes, and a confirmation screen, run
+`termrecall gui`. Use `termrecall gui --workspace` to start with the last
+captured workspace. [Desktop interface requirements and setup](docs/INSTALL.md#desktop-interface)
+
 Saved history reads local tool stores and works with the commands-only installation. With Bash capture enabled, the picker also offers the last captured workspace, including idle shells. The optional Pi extension records the exact conversation open in each Pi tab. When a captured tab has no verified conversation, choose one from history or open its directory. An ordinary command requires a separate restart approval. Typing `exit` in Bash removes that tab from recovery.
 
 | Tool | Saved conversations | Captured workspace |

@@ -74,6 +74,32 @@ UV_FIND_LINKS=/path/to/local/wheels ./install.sh --commands-only
 
 The resulting wheel includes a compiled Linux helper and carries the platform tag of the build system. Build the wheel on the intended platform and libc for deployment.
 
+## Desktop interface
+
+The optional GUI uses GTK 3 and PyGObject. On Mint or Ubuntu, install
+`python3-gi` and `gir1.2-gtk-3.0` through the system package manager. The
+bindings must match the Python interpreter used by TermRecall. Choose
+**Saved Conversations** or **Last Workspace**, check the rows you want, and
+review the exact sessions and directories before opening a batch.
+
+```bash
+termrecall gui
+termrecall gui --workspace
+```
+
+To add a TermRecall shortcut to your desktop app menu, register the generated
+launcher for your user. The shortcut is managed separately from the installer.
+
+```bash
+desktop_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p "$desktop_dir"
+termrecall gui --print-launcher > "$desktop_dir/termrecall-gui.desktop"
+```
+
+To use the GUI for the supported Cinnamon login chooser, set
+`TERMRECALL_LOGIN_GUI=1` in your desktop session environment and enable both
+autostart and the chooser. If the GUI cannot start, the terminal chooser opens.
+
 ## Reconfigure installed integrations (no reinstall)
 
 Public installed commands plan/apply only Bash, autostart, and chooser changes against the manifest-verified current installation. They never build, pip-install, create/switch/delete generations, or remove the application.

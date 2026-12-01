@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import os
 import shlex
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
 from termrecall.adapters.base import LaunchItem
 from termrecall.adapters.registry import create_adapter, detect_adapter
 from termrecall.backends import RestoreCandidate, candidates_from_timestamp, relative_time
+from termrecall.model import Outcome, OutcomeKind
 from termrecall.pi_capture import pi_file_matches
 from termrecall.sessions import clean_preview
 from termrecall.smart_query import apply_query, paginate, parse_query
@@ -183,6 +185,87 @@ def approve_batch(rows: Sequence[tuple[str, str]], stdin: TextIO, stdout: TextIO
     return stdin.readline().strip().casefold() in {"y", "yes"}
 
 
+@dataclass(frozen=True, slots=True)
+class HistoryItem:
+    candidate: RestoreCandidate
+    directory: Path
+    command: str | None
+    reason: str = ""
+
+    @property
+    def action(self) -> str:
+        identity = f"{self.candidate.tool} {self.candidate.session_id}"
+        if self.command:
+            return f"Resume {identity}"
+        suffix = f" ({self.reason})" if self.reason else ""
+        return f"Open directory only for {identity}{suffix}"
+
+
+class HistoryLaunchError(RuntimeError):
+    """A reviewed history batch could not start a terminal adapter."""
+
+
+def _available_history_directory(directory: Path) -> bool:
+    return directory.is_absolute() and directory.is_dir()
+
+
+def prepare_history(
+    candidates: Sequence[RestoreCandidate], *, directory_only: bool = False,
+) -> tuple[HistoryItem, ...]:
+    """Resolve available saved-history selections for review without launching them."""
+    items = []
+    for candidate in candidates:
+        directory = Path(candidate.cwd)
+        if _available_history_directory(directory):
+            command = None if directory_only else candidate.resume_command or None
+            reason = "" if directory_only else candidate.unavailable_reason
+            items.append(HistoryItem(candidate, directory, command, reason))
+    return tuple(items)
+
+
+def launch_history(
+    items: Sequence[HistoryItem], *, on_launch: Callable[[int], None] | None = None,
+) -> tuple[Outcome, ...]:
+    """Launch the reviewed batch and return one outcome per item in selection order."""
+    if not items:
+        return ()
+    adapter_name = detect_adapter()
+    if adapter_name is None:
+        raise HistoryLaunchError("No supported terminal detected.")
+    try:
+        adapter = create_adapter(adapter_name)
+    except ValueError as exc:
+        raise HistoryLaunchError(f"Unable to create terminal adapter: {exc}") from exc
+
+    launch_items = []
+    outcomes: dict[str, Outcome] = {}
+    for item in items:
+        candidate, directory, command = item.candidate, item.directory, item.command
+        identifier = candidate.item_id
+        if not _available_history_directory(directory):
+            outcomes[identifier] = Outcome(identifier, OutcomeKind.SKIP, "Directory unavailable. Skipping.")
+        elif command and candidate.tool == "pi" and not pi_file_matches(
+            Path(candidate.source_path), candidate.session_id, directory,
+        ):
+            outcomes[identifier] = Outcome(
+                identifier, OutcomeKind.SKIP, "Selected Pi conversation changed or is unavailable. Skipping.",
+            )
+        elif command and adapter_name == "gnome-terminal":
+            launch_items.append(LaunchItem(identifier, directory, None, native_argv=tuple(shlex.split(command))))
+        else:
+            launch_items.append(LaunchItem(identifier, directory, command))
+    if launch_items:
+        actions = adapter.plan(tuple(launch_items))
+        if on_launch is not None:
+            on_launch(len(launch_items))
+        for outcome in adapter.execute(actions, attempt_id="smart-restore"):
+            outcomes[outcome.item_id] = outcome
+    return tuple(
+        outcomes.get(identifier) or Outcome(identifier, OutcomeKind.UNCERTAIN, "Terminal launch unconfirmed.")
+        for identifier in (item.candidate.item_id for item in items)
+    )
+
+
 def run_smart_restore(
     stdin: TextIO, stdout: TextIO, stderr: TextIO, *,
     select_all: bool = False, directory_only: bool = False,
@@ -199,74 +282,52 @@ def run_smart_restore(
     if not selected:
         return 2
 
-    pending: list[tuple[RestoreCandidate, Path, str | None]] = []
+    pending = []
     for candidate in selected:
-        directory = Path(candidate.cwd)
-        command = None if directory_only else candidate.resume_command or None
-        if not directory.is_absolute() or not directory.is_dir():
-            print(f"Directory unavailable: {clean_preview(candidate.cwd)}", file=stderr)
-            if select_all:
-                continue
-            print("Enter a replacement absolute directory for a shell, or press Enter to skip: ",
-                  end="", file=stdout, flush=True)
-            replacement = stdin.readline()
-            if not replacement.strip():
-                continue
-            directory = Path(replacement.rstrip("\r\n")).expanduser()
-            if not directory.is_absolute() or not directory.is_dir():
-                print("Replacement directory is unavailable; skipping this item.", file=stderr)
-                continue
-            command = None
-        pending.append((candidate, directory, command))
+        prepared = prepare_history((candidate,), directory_only=directory_only)
+        if prepared:
+            pending.extend(prepared)
+            continue
+        print(f"Directory unavailable: {clean_preview(candidate.cwd)}", file=stderr)
+        if select_all:
+            continue
+        print("Enter a replacement absolute directory for a shell, or press Enter to skip: ",
+              end="", file=stdout, flush=True)
+        replacement = stdin.readline()
+        if not replacement.strip():
+            continue
+        directory = Path(replacement.rstrip("\r\n")).expanduser()
+        if not _available_history_directory(directory):
+            print("Replacement directory is unavailable; skipping this item.", file=stderr)
+            continue
+        reason = "" if directory_only else candidate.unavailable_reason
+        pending.append(HistoryItem(candidate, directory, None, reason))
     if not pending:
         print("No selected directories are available.", file=stderr)
         return 1
 
-    preview = []
-    for candidate, directory, command in pending:
-        identity = f"{candidate.tool} {candidate.session_id}"
-        action = f"Resume {identity}" if command else f"Open directory only for {identity}"
-        if not command and not directory_only and candidate.unavailable_reason:
-            action = f"{action} ({candidate.unavailable_reason})"
-        preview.append((action, str(directory)))
+    preview = [(item.action, str(item.directory)) for item in pending]
     if not select_all and not approve_batch(preview, stdin, stdout):
         print("Restore cancelled.", file=stderr)
         return 2
 
-    adapter_name = detect_adapter()
-    if adapter_name is None:
-        print("No supported terminal detected.", file=stderr)
-        return 3
+    def show_launch(count: int) -> None:
+        noun = "tab" if count == 1 else "tabs"
+        print(f"\n  Opening {count} {noun}…", file=stdout, flush=True)
+
     try:
-        adapter = create_adapter(adapter_name)
-    except ValueError as exc:
-        print(f"Unable to create terminal adapter: {exc}", file=stderr)
+        outcomes = launch_history(pending, on_launch=show_launch)
+    except HistoryLaunchError as exc:
+        print(str(exc), file=stderr)
         return 3
 
-    launch_items = []
-    for candidate, directory, command in pending:
-        if command and candidate.tool == "pi" and not pi_file_matches(
-            Path(candidate.source_path), candidate.session_id, directory,
-        ):
-            print(f"Selected Pi conversation {clean_preview(candidate.session_id)} changed or is unavailable. Skipping.",
-                  file=stderr)
-            continue
-        if command and adapter_name == "gnome-terminal":
-            launch_items.append(LaunchItem(candidate.item_id, directory, None, native_argv=tuple(shlex.split(command))))
-        else:
-            launch_items.append(LaunchItem(candidate.item_id, directory, command))
-    if not launch_items:
-        return 1
-    actions = adapter.plan(tuple(launch_items))
-    noun = "tab" if len(launch_items) == 1 else "tabs"
-    print(f"\n  Opening {len(launch_items)} {noun}…", file=stdout, flush=True)
-    outcomes = adapter.execute(actions, attempt_id="smart-restore")
-    failed = len(launch_items) != len(selected)
+    failed = len(pending) != len(selected)
     labels = {candidate.item_id: f"{candidate.tool} {candidate.session_id}" for candidate in selected}
     for outcome in outcomes:
         outcome_failed = outcome.kind.value != "success"
         failed = failed or outcome_failed
         label = labels.get(outcome.item_id, outcome.item_id)
-        print(f"  {terminal_text(label)}  ·  {terminal_text(outcome.message)}", file=stdout)
+        output = stderr if outcome.kind is OutcomeKind.SKIP else stdout
+        print(f"  {terminal_text(label)}  ·  {terminal_text(outcome.message)}", file=output)
     print("\n  Restore finished with warnings or failures." if failed else "\n  Restore finished.", file=stdout)
     return 1 if failed else 0

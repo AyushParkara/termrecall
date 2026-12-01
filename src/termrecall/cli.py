@@ -69,12 +69,16 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{status,snapshot,list,restore,sessions,discard,doctor,setup,autostart,uninstall,chooser}",
+        metavar="{status,snapshot,list,restore,gui,sessions,discard,doctor,setup,autostart,uninstall,chooser}",
     )
     commands.add_parser("status", help="show service and durability status")
     commands.add_parser("snapshot", help="synchronously save current state")
     commands.add_parser("pi-extension-path", help="print the installed Pi capture extension path")
     commands.add_parser("list", help="list recoverable terminal items")
+    gui = commands.add_parser("gui", help="open the desktop restore picker")
+    gui_mode = gui.add_mutually_exclusive_group()
+    gui_mode.add_argument("--workspace", action="store_true", help="start on the captured workspace")
+    gui_mode.add_argument("--print-launcher", action="store_true", help="print an app menu desktop entry")
     restore = commands.add_parser("restore", help="restore selected terminal items")
     selection = restore.add_mutually_exclusive_group()
     selection.add_argument("--all", action="store_true", help="select every item")
@@ -1006,6 +1010,21 @@ def _production_server(paths: XDGPaths, *, state_root: Path | None = None) -> ob
 
 async def _production_chooser(response: RestoreListResponse) -> None:
     del response
+    if os.environ.get("TERMRECALL_LOGIN_GUI") == "1":
+        try:
+            graphical = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "termrecall", "gui", "--workspace",
+            )
+            try:
+                if await graphical.wait() == EXIT_OK:
+                    return
+            except asyncio.CancelledError:
+                with suppress(ProcessLookupError):
+                    graphical.terminate()
+                await graphical.wait()
+                raise
+        except OSError:
+            pass
     executable = shutil.which("gnome-terminal")
     if executable is None:
         return
@@ -1037,6 +1056,28 @@ async def _production_chooser(response: RestoreListResponse) -> None:
         "restore",
     )
     await process.wait()
+
+
+def _print_gui_launcher(stdout: TextIO, stderr: TextIO) -> int:
+    installed = Path.home() / ".local/bin/termrecall"
+    executable = str(installed) if installed.is_file() else shutil.which("termrecall")
+    arguments = "gui" if executable else "-m termrecall gui"
+    executable = executable or sys.executable
+    if not Path(executable).is_absolute() or "=" in executable or any(
+        char in executable for char in "\n\r\t\0"
+    ):
+        print("Cannot represent the executable path in a desktop launcher.", file=stderr)
+        return EXIT_FAILURE
+    # Desktop values are unescaped before the Exec command is parsed.
+    quoted = "".join("\\" + char if char in '\\"`$' else char for char in executable)
+    quoted = quoted.replace("\\", "\\\\").replace("%", "%%")
+    print(
+        "[Desktop Entry]\nType=Application\nName=TermRecall\n"
+        "Comment=Find and restore terminal workspaces\nIcon=utilities-terminal\n"
+        f'Exec="{quoted}" {arguments}\nTerminal=false\nCategories=Utility;',
+        file=stdout,
+    )
+    return EXIT_OK
 
 
 def _run_login_command(paths: XDGPaths) -> int:
@@ -1138,6 +1179,12 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
             return EXIT_FAILURE
     if args.command == "sessions":
         return _sessions(args, stdin, stdout, stderr)
+    if args.command == "gui":
+        if args.print_launcher:
+            return _print_gui_launcher(stdout, stderr)
+        from termrecall.gui import run_gui
+
+        return run_gui(workspace_first=args.workspace)
     if args.command == "pi-extension-path":
         from termrecall.pi_capture import extension_path
 
