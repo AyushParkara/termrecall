@@ -15,7 +15,6 @@ RUN useradd --create-home --uid 1000 termrecall \
 WORKDIR /app
 COPY --chown=termrecall:termrecall pyproject.toml setup.py MANIFEST.in README.md LICENSE THIRD_PARTY.md \
     install.sh installer_probe.py cleanup_private_tree.py ./
-COPY --chown=termrecall:termrecall LICENSES/ ./LICENSES/
 COPY --chown=termrecall:termrecall docs/INSTALL.md ./docs/
 COPY --chown=termrecall:termrecall docs/acceptance/linux-mint-22.3.md ./docs/acceptance/
 COPY --chown=termrecall:termrecall native/ ./native/

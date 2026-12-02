@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Reopen saved coding conversations and captured terminal workspaces on Linux."
 requires-python = ">=3.12"
 license = "GPL-3.0-or-later"
-license-files = ["LICENSE", "THIRD_PARTY.md", "LICENSES/*"]
+license-files = ["LICENSE", "THIRD_PARTY.md"]
 readme = "README.md"
 dependencies = []
 

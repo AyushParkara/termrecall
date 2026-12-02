@@ -72,4 +72,4 @@ The desktop smoke test is opt-in and opens real GNOME Terminal windows only when
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE), [THIRD_PARTY.md](THIRD_PARTY.md), and [LICENSES/README](LICENSES/README).
+GPL-3.0-or-later. See [LICENSE](LICENSE) and [THIRD_PARTY.md](THIRD_PARTY.md).
