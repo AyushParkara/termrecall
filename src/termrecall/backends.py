@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import hashlib
 import shlex
+import shutil
+import subprocess
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -65,7 +67,25 @@ def relative_time(ts: str) -> str:
         return f"{int(secs / 60)}m ago"
     if secs < 86400:
         return f"{int(secs / 3600)}h ago"
-    return f"{int(secs / 86400)}d ago"
+    if secs < 8 * 86400:
+        return f"{int(secs / 86400)}d ago"
+    # Long day counts ("1113d ago") are hard to place; show the local date.
+    local = value.astimezone()
+    return f"{local.day} {local:%b %Y}"
+
+
+TOOL_DISPLAY_NAMES = {
+    "pi": "Pi",
+    "codex": "Codex",
+    "opencode": "OpenCode",
+    "hermes": "Hermes",
+    "claude": "Claude Code",
+}
+
+
+def tool_display_name(tool: str, default: str | None = None) -> str:
+    """Human-facing product name for a tool id."""
+    return TOOL_DISPLAY_NAMES.get(tool, tool if default is None else default)
 
 
 class Backend(StrEnum):
@@ -188,8 +208,23 @@ def _resume_command_for(
                 argv[1:1] = ["--profile", profile]
                 argv[:0] = ["env", f"HERMES_HOME={root}"]
         return shlex.join(argv)
-    except Exception:
+    except (OSError, ValueError, LookupError, subprocess.SubprocessError):
         return ""
+
+
+def _resume_unavailable_reason(tool: str) -> str:
+    """Say why no resume command was built for a native-history tool."""
+    from termrecall.adapters.resume import _KNOWN_NATIVE_RESUME, _probe_help_output
+
+    if shutil.which(tool) is None:
+        return f"Native resume is unavailable: {tool} was not found on PATH."
+    if not _probe_help_output(tool, shutil.which):
+        return f"Native resume is unavailable: {tool} --help failed or printed nothing."
+    known = _KNOWN_NATIVE_RESUME.get(tool)
+    if known is not None:
+        options = " or ".join(known[1])
+        return f"Native resume is unavailable: {tool} --help does not list {options}."
+    return f"Native resume is unavailable for this {tool} conversation."
 
 
 def _candidate_from_record(record: SessionRecord, *, source: str, item_id: str | None = None) -> RestoreCandidate:
@@ -200,7 +235,7 @@ def _candidate_from_record(record: SessionRecord, *, source: str, item_id: str |
     elif not reason:
         command = _resume_command_for(record.tool, record.session_id, record.store, source_path=record.source_path)
         if not command:
-            reason = f"Native resume is unavailable for this {record.tool} conversation."
+            reason = _resume_unavailable_reason(record.tool)
     return RestoreCandidate(
         item_id=item_id or candidate_item_id(record.tool, record.store, record.session_id),
         tool=record.tool,

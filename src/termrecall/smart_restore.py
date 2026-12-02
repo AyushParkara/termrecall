@@ -12,7 +12,7 @@ from typing import TextIO
 
 from termrecall.adapters.base import LaunchItem
 from termrecall.adapters.registry import create_adapter, detect_adapter
-from termrecall.backends import RestoreCandidate, candidates_from_timestamp, relative_time
+from termrecall.backends import RestoreCandidate, candidates_from_timestamp, relative_time, tool_display_name
 from termrecall.model import Outcome, OutcomeKind
 from termrecall.pi_capture import pi_file_matches
 from termrecall.sessions import clean_preview
@@ -57,9 +57,7 @@ def _render_page(
     print(f"  {terminal_heading(f'{label} {start}–{end} of {total}', stdout)}  ·  Page {page}/{pages}", file=stdout)
     for offset, candidate in enumerate(visible, 1):
         number = start + offset - 1
-        tool = {"pi": "Pi", "codex": "Codex", "opencode": "OpenCode", "hermes": "Hermes"}.get(
-            candidate.tool, clean_preview(candidate.tool) or "Shell",
-        )
+        tool = tool_display_name(candidate.tool, clean_preview(candidate.tool) or "Shell")
         age = relative_time(candidate.last_activity)
         availability = "  ·  Directory only" if candidate.unavailable_reason else ""
         print(f"  {number:>3}  {tool}  ·  {age}{availability}", file=stdout)
