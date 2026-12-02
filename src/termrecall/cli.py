@@ -688,7 +688,11 @@ def _sessions(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr: T
     """List saved conversations directly from the tools' local stores."""
     from termrecall.smart_restore import terminal_text
 
+    from termrecall.sessions import truncated_stores
+
     cands = candidates_from_timestamp(Path.home())
+    for store, kept, found in truncated_stores():
+        print(f"note: read the newest {kept} of {found} files in {terminal_text(store)}; older ones are not listed", file=stderr)
     if args.tool:
         cands = [c for c in cands if c.tool.casefold() == args.tool.casefold()]
     if args.cwd:
