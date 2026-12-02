@@ -1,0 +1,59 @@
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and verify Linux x86-64 distributions
+        run: |
+          mkdir -p artifacts
+          docker run --rm -i \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "$PWD:/source" -v "$PWD/artifacts:/artifacts" -w /source \
+            quay.io/pypa/manylinux_2_28_x86_64@sha256:13fcfc34ebda190dc5781b8abef30bb4ebd41b947cc9e48af93a21ce73492fd4 \
+            bash -s <<'BUILD'
+          set -euo pipefail
+          export PATH="/opt/python/cp312-cp312/bin:$PATH"
+          python -m venv /tmp/build-env
+          source /tmp/build-env/bin/activate
+          python -m pip install 'build>=1,<2' 'twine>=6,<7'
+          python -m build --outdir /tmp/dist
+          auditwheel repair --plat manylinux_2_28_x86_64 -w /artifacts /tmp/dist/*.whl
+          cp /tmp/dist/*.tar.gz /artifacts/
+          python -m twine check --strict /artifacts/*.tar.gz /artifacts/*.whl
+          python -m venv /tmp/check-env
+          /tmp/check-env/bin/python -m pip install --no-index --no-deps /artifacts/*.whl
+          /tmp/check-env/bin/termrecall --help
+          BUILD
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: termrecall-distributions
+          path: artifacts/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/termrecall/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: termrecall-distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
