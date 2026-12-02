@@ -14,6 +14,17 @@ the end-to-end acceptance environment. Other Linux distributions and
 desktop combinations have varying terminal and toolkit availability.
 macOS and Windows are outside this release's support.
 
+## Commands only from PyPI
+
+To browse and reopen saved conversations without the capture service, you can install the published package as a user tool:
+
+```bash
+pipx install termrecall      # or: uv tool install termrecall
+termrecall restore
+```
+
+This gives you the `termrecall` commands only. `termrecall setup`, `termrecall autostart`, and `termrecall uninstall` manage the Bash capture, autostart, and chooser integrations that `./install.sh` installs, so they report `no installed manifest` after a PyPI install. Use `./install.sh` when you want those integrations.
+
 ## Bootstrap with ./install.sh (primary method)
 
 Use a verified, user-owned source checkout. The checkout root and checked source files must have group and other write permissions disabled. Run the bootstrap as your regular user.
@@ -72,9 +83,11 @@ The table shows defaults. Interactive mode prompts for all three states. `--comm
 The default wheel build is offline. It uses `setuptools>=77` from the `uv` cache or a local wheel directory. Before building, `./install.sh` checks both prerequisites and, if one is missing, stops with the fix:
 
 - **`uv is not installed`**: install it for your user, for example `pipx install uv` (`sudo apt install pipx` first if needed), and make sure `~/.local/bin` is on `PATH`. Other methods are listed at <https://docs.astral.sh/uv/getting-started/installation/>.
-- **`setuptools>=77 is not available offline`**: fill the `uv` cache once while online, then re-run the installer.
+- **`setuptools>=77 is not available offline`**: re-run with `--online` to let `uv` fetch it once (the wheel build itself stays offline), or fill the `uv` cache yourself while online and re-run the installer.
 
 ```bash
+./install.sh --commands-only --online
+# or, to fill the cache yourself:
 uv run --no-project --python 3.12 --with 'setuptools>=77' python -c pass
 ```
 
