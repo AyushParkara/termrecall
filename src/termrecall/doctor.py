@@ -180,7 +180,11 @@ def _socket_check(paths: XDGPaths) -> Diagnostic:
     try:
         metadata = path.lstat()
     except FileNotFoundError:
-        return Diagnostic("socket", "warning", f"service socket is absent: {path}", "start TermRecall from the supported login integration")
+        return Diagnostic(
+            "socket", "warning", f"service socket is absent: {path}",
+            "the capture service starts at login from the Cinnamon autostart entry (termrecall autostart enable); "
+            "without it, termrecall sessions and termrecall restore --backend timestamp still work",
+        )
     except OSError:
         return Diagnostic("socket", "error", f"service socket cannot be inspected: {path}", "inspect the runtime directory")
     if (
@@ -343,14 +347,29 @@ def _lifecycle_diagnostics(paths: LifecyclePaths, uid: int) -> list[Diagnostic]:
     return diagnostics
 
 
-def run_doctor(paths: XDGPaths, adapter: TerminalAdapter) -> Sequence[Diagnostic]:
+_CAPTURE_DESKTOPS = frozenset({"X-Cinnamon", "Cinnamon"})
+
+
+def run_doctor(paths: XDGPaths, adapter: TerminalAdapter, *, runtime_error: str | None = None) -> Sequence[Diagnostic]:
+    """Run every check.
+
+    With ``runtime_error`` set (no usable ``XDG_RUNTIME_DIR``), the checks that
+    need the per-user runtime directory are reported as one error and the
+    remaining checks still run.
+    """
     diagnostics: list[Diagnostic] = [
         _file_check("bash hook", BASH_HOOK_PATH),
         _file_check("native helper", NATIVE_HELPER_PATH, executable=True),
-        _directory_check("runtime directory", paths.runtime_dir),
-        _socket_check(paths),
-        _state_check(paths.state_dir),
     ]
+    if runtime_error is None:
+        diagnostics.extend((_directory_check("runtime directory", paths.runtime_dir), _socket_check(paths)))
+    else:
+        diagnostics.append(Diagnostic(
+            "runtime directory", "error", runtime_error,
+            "run from a desktop or systemd login session (ssh and su sessions often have no XDG_RUNTIME_DIR); "
+            "saved conversations still work with termrecall sessions",
+        ))
+    diagnostics.append(_state_check(paths.state_dir))
     try:
         boot_id = read_boot_id()
     except (OSError, ValueError):
@@ -363,7 +382,13 @@ def run_doctor(paths: XDGPaths, adapter: TerminalAdapter) -> Sequence[Diagnostic
     if desktops:
         diagnostics.append(Diagnostic("desktop session", "ok", f"XDG_CURRENT_DESKTOP={desktop}"))
     else:
-        diagnostics.append(Diagnostic("desktop session", "warning", "supported desktop was not detected", "run in a Cinnamon, GNOME, XFCE, or KDE session"))
+        diagnostics.append(Diagnostic("desktop session", "warning", "supported desktop was not detected", "run in a Cinnamon, GNOME, XFCE, or KDE session to reopen terminals"))
+    if not any(name in _CAPTURE_DESKTOPS for name in desktop.split(":")):
+        diagnostics.append(Diagnostic(
+            "capture service desktop", "warning",
+            "the capture service and login chooser start automatically only in Cinnamon",
+            "saved conversations still work here with termrecall sessions and termrecall restore --backend timestamp",
+        ))
     screen = os.environ.get("GNOME_TERMINAL_SCREEN")
     diagnostics.append(Diagnostic("GNOME Terminal shell context", "ok", "GNOME_TERMINAL_SCREEN is present (informational only)" if screen else "GNOME_TERMINAL_SCREEN is absent (informational only)"))
 
@@ -382,7 +407,8 @@ def run_doctor(paths: XDGPaths, adapter: TerminalAdapter) -> Sequence[Diagnostic
         diagnostics.append(Diagnostic("adapter capabilities", "ok", "all advertised adapter capabilities are available"))
     diagnostics.append(_file_check("login chooser", CHOOSER_PATH))
     diagnostics.append(_chooser_config_check(paths))
-    diagnostics.append(_durability_check(paths))
+    if runtime_error is None:
+        diagnostics.append(_durability_check(paths))
     try:
         lifecycle_paths = resolve_lifecycle_paths(os.environ, Path(os.environ.get("HOME", str(Path.home()))))
         diagnostics.extend(_lifecycle_diagnostics(lifecycle_paths, os.getuid()))

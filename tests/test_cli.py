@@ -58,6 +58,23 @@ class CliTests(unittest.TestCase):
         self.assertNotIn(b"Traceback", stderr)
         self.assertEqual(process.returncode, 141)
 
+    def test_doctor_reports_missing_runtime_dir_and_continues(self):
+        result = termrecall("doctor", home=self.home)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("[ERROR] runtime directory: XDG_RUNTIME_DIR is required", result.stdout)
+        self.assertIn("boot ID", result.stdout)
+        self.assertIn("install manifest", result.stdout)
+
+    def test_service_errors_point_to_commands_that_work_without_it(self):
+        runtime = self.home / "run"
+        runtime.mkdir(mode=0o700)
+        env = dict(os.environ, HOME=str(self.home), PYTHONPATH=str(SRC), XDG_RUNTIME_DIR=str(runtime))
+        result = subprocess.run([sys.executable, "-m", "termrecall", "status"], env=env,
+                                capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("service is not available", result.stderr)
+        self.assertIn("termrecall sessions", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

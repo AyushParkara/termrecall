@@ -163,11 +163,23 @@ def _print_error(response: ErrorResponse, stderr: TextIO) -> int:
     return EXIT_FAILURE
 
 
+_SERVICE_HINT = (
+    "hint: saved conversations work without the capture service: "
+    "termrecall sessions, or termrecall restore --backend timestamp"
+)
+
+
+def _print_service_error(exc: Exception, stderr: TextIO) -> None:
+    print(f"error: {exc}", file=stderr)
+    if isinstance(exc, ServiceUnavailable):
+        print(_SERVICE_HINT, file=stderr)
+
+
 def _request(client: ServiceClient, request: object, stderr: TextIO) -> object | None:
     try:
         response = client.request(request)  # type: ignore[arg-type]
     except (ServiceUnavailable, ValueError) as exc:
-        print(f"error: {exc}", file=stderr)
+        _print_service_error(exc, stderr)
         return None
     if isinstance(response, ErrorResponse):
         _print_error(response, stderr)
@@ -328,7 +340,7 @@ def _list_response(
     try:
         response = _fetch_workspace(client, request)
     except (ServiceUnavailable, ValueError) as exc:
-        print(f"error: {exc}", file=stderr)
+        _print_service_error(exc, stderr)
         return None
     if isinstance(response, ErrorResponse):
         _print_error(response, stderr)
@@ -1160,7 +1172,19 @@ def _doctor(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     from termrecall.adapters.registry import create_adapter, detect_adapter
     from termrecall.doctor import cleanup_stale_socket, run_doctor
 
-    paths = _paths()
+    runtime_error = None
+    try:
+        paths = _paths()
+    except ValueError as exc:
+        if args.cleanup_stale_socket:
+            raise
+        runtime_error = str(exc)
+        home = Path.home()
+        paths = XDGPaths(
+            Path("/nonexistent-runtime-dir/termrecall"),
+            Path(os.environ.get("XDG_STATE_HOME", home / ".local/state")) / "termrecall",
+            Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")) / "termrecall",
+        )
     if args.cleanup_stale_socket:
         try:
             identity = cleanup_stale_socket(paths)
@@ -1170,7 +1194,7 @@ def _doctor(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         print(f"removed verified stale socket inode {identity[0]}:{identity[1]}", file=stdout)
         return EXIT_OK
     adapter = create_adapter(detect_adapter(shutil.which) or "gnome-terminal", shutil.which)
-    diagnostics = run_doctor(paths, adapter)
+    diagnostics = run_doctor(paths, adapter, runtime_error=runtime_error)
     for diagnostic in diagnostics:
         print(f"[{diagnostic.status.upper()}] {diagnostic.name}: {diagnostic.message}", file=stdout)
         if diagnostic.remedy:
@@ -1267,6 +1291,7 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         if args.command == "restore" and args.backend == "auto":
             return _restore_from_timestamp(args, stdin, stdout, stderr)
         print(f"error: {exc}", file=stderr)
+        print(_SERVICE_HINT, file=stderr)
         return EXIT_FAILURE
     if args.command == "status":
         return _status(client, stdout, stderr)
