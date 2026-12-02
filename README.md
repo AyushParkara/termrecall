@@ -1,6 +1,6 @@
 # TermRecall
 
-Find an older coding conversation or reopen your last terminal workspace. TermRecall supports Bash capture on Linux Mint 22.3 Cinnamon and uses Python 3.12.
+Find an older coding conversation or reopen your last terminal workspace. TermRecall runs on Linux with Python 3.12 or newer. Manual recovery from saved history works with supported terminal emulators. The session capture service and automatic login restore use Cinnamon. Linux Mint 22.3 is the end-to-end test platform.
 
 ## Find and reopen your work
 

@@ -2,11 +2,17 @@
 
 ## Requirements
 
-- Linux Mint 22.3 Cinnamon
-- GNOME Terminal and interactive Bash
-- Python 3.12 with `venv`
-- A C11 compiler (`cc`) for the native nonblocking helper
+- Linux with a supported terminal emulator for opening recovered sessions
+- Bash and Python 3.12 or newer with `venv`
+- A C11 compiler (`cc`) for the native helpers
 - `uv` and a locally available `setuptools>=77` build dependency
+
+Use `--commands-only` for saved-history browsing and manual restore on
+compatible Linux distributions. The capture service and automatic login
+chooser require Cinnamon. Linux Mint 22.3 Cinnamon with GNOME Terminal is
+the end-to-end acceptance environment. Other Linux distributions and
+desktop combinations have varying terminal and toolkit availability.
+macOS and Windows are outside this release's support.
 
 ## Bootstrap with ./install.sh (primary method)
 
