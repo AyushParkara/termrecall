@@ -82,6 +82,25 @@ __termrecall_start_bridge() {
     return 0
 }
 
+# Bash keeps space-prefixed lines out of history when HISTCONTROL has
+# ignorespace or ignoreboth; keep them out of recovery too.  Such a line does
+# not advance the history number, while a duplicate (ignoredups) repeats the
+# previous entry's text, so only a non-advancing, non-duplicate line is skipped.
+__termrecall_history_skips() {
+    local command=${1-} entry number text
+    [[ ${HISTCONTROL-} == *ignorespace* || ${HISTCONTROL-} == *ignoreboth* ]] || return 1
+    [[ -o history ]] || return 1
+    entry=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null) || return 1
+    [[ $entry =~ ^[[:space:]]*([0-9]+)[*[:space:]]+(.*)$ ]] || return 1
+    number=${BASH_REMATCH[1]} text=${BASH_REMATCH[2]}
+    if [[ $number != "${__termrecall_history_number-}" ]]; then
+        __termrecall_history_number=$number
+        return 1
+    fi
+    [[ -n $command && $text == *"$command"* ]] && return 1
+    return 0
+}
+
 __termrecall_preexec() {
     local prior_status=$? command=${1:-$BASH_COMMAND} escaped frame
     [[ ${__termrecall_busy-} != 1 ]] || return "$prior_status"
@@ -93,6 +112,10 @@ __termrecall_preexec() {
             __termrecall_explicit_exit_sent=1
         fi
     elif [[ -n ${__termrecall_active_sequence-} ]]; then
+        :
+    elif [[ $command == [[:space:]]* ]] && [[ ${HISTCONTROL-} == *ignorespace* || ${HISTCONTROL-} == *ignoreboth* ]]; then
+        :
+    elif __termrecall_history_skips "$command"; then
         :
     elif ((${#command} > 0 && ${#command} <= 3072)) && __termrecall_json_string "$command"; then
         escaped=$REPLY
@@ -153,7 +176,9 @@ __termrecall_debug_trap() {
                         __termrecall_queue "{\"schema_version\":1,\"type\":\"explicit_exit\",\"shell_id\":\"$TERMRECALL_SHELL_ID\"}"
                         __termrecall_explicit_exit_sent=1
                     fi
-                elif [[ -z ${__termrecall_active_sequence-} ]] && ((${#command} > 0 && ${#command} <= 3072)) && __termrecall_json_string "$command"; then
+                elif [[ -n ${__termrecall_active_sequence-} ]] || __termrecall_history_skips "$command"; then
+                    :
+                elif ((${#command} > 0 && ${#command} <= 3072)) && __termrecall_json_string "$command"; then
                     ((TERMRECALL_COMMAND_SEQUENCE++))
                     __termrecall_active_sequence=$TERMRECALL_COMMAND_SEQUENCE
                     export TERMRECALL_ACTIVE_COMMAND=$__termrecall_active_sequence
@@ -249,6 +274,7 @@ else
     PROMPT_COMMAND=(__termrecall_prompt)
 fi
 
+__termrecall_history_skips "" || :
 __termrecall_start_bridge
 if [[ -n ${TERMRECALL_BRIDGE_FD-} ]]; then
     __termrecall_installed=1

@@ -13,7 +13,7 @@ _REDACTED_DISPLAY = "[sensitive command redacted]"
 _SECRET_VALUE_PATTERN = r"(?:'[^']+'|\"[^\"]+\"|[^\s'\";]+)"
 _CREDENTIAL_NAME_PATTERN = (
     r"(?:aws_)?(?:secret(?:_access)?_key|access_key|api[_-]?(?:key|token)|"
-    r"auth[_-]?token|password|passwd|pwd|token)"
+    r"auth[_-]?token|password|passwd|pwd|token|secret)"
 )
 _QUOTE_NORMALIZED_CREDENTIAL_NAME_PATTERN = (
     rf"(?:'{_CREDENTIAL_NAME_PATTERN}'|\"{_CREDENTIAL_NAME_PATTERN}\"|"
@@ -378,7 +378,7 @@ def _contains_raw_secret_marker(command: str) -> bool:
 
 def _contains_normalized_credential(tokens: list[str]) -> bool:
     normalized = " ".join(tokens)
-    if _CREDENTIAL_RE.search(normalized):
+    if _CREDENTIAL_RE.search(normalized) or _contains_cli_password(tokens):
         return True
     for index, token in enumerate(tokens):
         match = re.fullmatch(r"(?i)authorization\s*:(.*)", token)
@@ -386,6 +386,33 @@ def _contains_normalized_credential(tokens: list[str]) -> bool:
             return True
         if token.lower() == "authorization" and index + 1 < len(tokens) and tokens[index + 1] == ":":
             return _authorization_has_separate_value(tokens, index + 1)
+    return False
+
+
+# Clients that take a password as ``-pVALUE`` (attached) and, for some, as
+# ``-p VALUE``.  For the MySQL family ``-p`` alone prompts and the next token is
+# the database name, so only the attached form carries a secret.
+_ATTACHED_PASSWORD_CLIENTS = {"mysql", "mariadb", "mysqldump", "mysqladmin", "mariadb-dump", "mariadb-admin"}
+_SEPARATE_PASSWORD_CLIENTS = {"sshpass"}
+_LOGIN_PASSWORD_CLIENTS = {"docker", "podman", "nerdctl", "buildah", "skopeo", "helm", "oras"}
+
+
+def _contains_cli_password(tokens: list[str]) -> bool:
+    index = 0
+    while index < len(tokens) and _ENV_ASSIGNMENT_RE.fullmatch(tokens[index]):
+        index += 1
+    if index >= len(tokens):
+        return False
+    executable = PurePosixPath(tokens[index]).name.lower()
+    arguments = tokens[index + 1:]
+    if executable in _ATTACHED_PASSWORD_CLIENTS:
+        return any(token.startswith("-p") and len(token) > 2 and not token.startswith("--") for token in arguments)
+    if executable in _SEPARATE_PASSWORD_CLIENTS or (executable in _LOGIN_PASSWORD_CLIENTS and "login" in arguments):
+        for position, token in enumerate(arguments):
+            if token.startswith("-p") and len(token) > 2 and not token.startswith("--"):
+                return True
+            if token == "-p" and position + 1 < len(arguments):
+                return True
     return False
 
 
