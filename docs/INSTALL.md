@@ -24,7 +24,7 @@ A normal `git clone` under a common umask is group writable, so `./install.sh` r
 
 ```bash
 umask 077 && mkdir -p "$HOME/.cache" && dest=$(mktemp -d "$HOME/.cache/termrecall-src.XXXXXX") && \
-  cp -R --no-preserve=mode,ownership -- /path/to/termrecall/. "$dest" && \
+  cp -R -- /path/to/termrecall/. "$dest" && \
   chmod -R go-w "$dest" && cd "$dest" && ./install.sh --commands-only --dry-run
 ```
 

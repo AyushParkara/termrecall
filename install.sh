@@ -205,7 +205,7 @@ preflight_source_permissions() {
                 printf '  The installer only runs from a source tree that only you can write.\n'
                 printf '  Nothing was changed. Stage a private copy and run the installer from it:\n\n'
                 printf '    umask 077 && mkdir -p "$HOME/.cache" && dest=$(mktemp -d "$HOME/.cache/termrecall-src.XXXXXX") && \\\n'
-                printf '      cp -R --no-preserve=mode,ownership -- %s/. "$dest" && \\\n' "$quoted_source"
+                printf '      cp -R -- %s/. "$dest" && \\\n' "$quoted_source"
                 printf '      chmod -R go-w "$dest" && cd "$dest" && ./install.sh%s\n\n' "${ORIGINAL_ARGS:+ $ORIGINAL_ARGS}"
             } >&2
             exit 3
