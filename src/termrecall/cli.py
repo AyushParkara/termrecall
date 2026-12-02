@@ -64,8 +64,21 @@ class _UniqueStore(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number: {value!r}") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
+    from termrecall import __version__
+
     parser = argparse.ArgumentParser(prog="termrecall")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(
         dest="command",
         required=True,
@@ -97,7 +110,8 @@ def build_parser() -> argparse.ArgumentParser:
     sessions = commands.add_parser("sessions", help="list restorable agent sessions from tool stores (no server needed)")
     sessions.add_argument("--tool", help="filter by tool name (e.g. codex, pi)")
     sessions.add_argument("--cwd", help="only sessions in this directory")
-    sessions.add_argument("--limit", type=int, default=20, help="max sessions to show")
+    sessions.add_argument("--limit", type=_positive_int, default=20, help="max sessions to show (1 or more)")
+    sessions.add_argument("--json", action="store_true", help="print the sessions as a JSON array")
     doctor = commands.add_parser("doctor", help="check local integration and safety")
     doctor.add_argument("--cleanup-stale-socket", action="store_true", help="remove only a lock-verified stale socket")
     setup = commands.add_parser("setup", help="configure installed Bash, autostart, and chooser integrations")
@@ -699,6 +713,12 @@ def _sessions(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr: T
         target = os.path.abspath(os.path.expanduser(args.cwd))
         cands = [c for c in cands if os.path.normpath(c.cwd) == target]
     cands = cands[:args.limit]
+    if args.json:
+        fields = ("tool", "session_id", "cwd", "title", "summary", "first_activity", "last_activity",
+                  "resume_command", "unavailable_reason", "store", "source_path")
+        rows = [{name: getattr(c, name) for name in fields} for c in cands]
+        print(json.dumps(rows, ensure_ascii=False, indent=2), file=stdout)
+        return EXIT_OK if cands else EXIT_WARNING
     if not cands:
         print("no restorable sessions found", file=stdout)
         return EXIT_WARNING
@@ -1265,4 +1285,13 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
 
 
 def main() -> None:
-    raise SystemExit(run(sys.argv[1:], sys.stdin, sys.stdout, sys.stderr))
+    try:
+        status = run(sys.argv[1:], sys.stdin, sys.stdout, sys.stderr)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader went away (e.g. ``| head``).  Point stdout at /dev/null so
+        # the interpreter's final flush cannot raise again, and exit quietly.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        status = 128 + signal.SIGPIPE
+    raise SystemExit(status)
