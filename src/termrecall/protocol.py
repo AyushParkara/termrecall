@@ -17,6 +17,7 @@ from termrecall.model import (
     CommandRecord,
     OutcomeKind,
     ProcessIdentity,
+    CodexBinding,
     PiBinding,
     ResumeChoices,
     RestorationLevel,
@@ -57,6 +58,7 @@ class EventType(StrEnum):
 class Operation(StrEnum):
     REGISTER = "register"
     PI_SESSION = "pi_session"
+    CODEX_SESSION = "codex_session"
     COMMAND_STARTED = "command_started"
     COMMAND_FINISHED = "command_finished"
     PROMPT_READY = "prompt_ready"
@@ -226,6 +228,13 @@ class PiSessionRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class CodexSessionRequest:
+    shell_id: str
+    command_sequence: int
+    binding: CodexBinding | None
+
+
+@dataclass(frozen=True, slots=True)
 class StatusRequest:
     pass
 
@@ -275,7 +284,7 @@ class DiscardRequest:
 
 
 ServiceRequest: TypeAlias = (
-    RegisterRequest | EventRequest | PiSessionRequest | StatusRequest | SnapshotRequest | RestoreListRequest
+    RegisterRequest | EventRequest | PiSessionRequest | CodexSessionRequest | StatusRequest | SnapshotRequest | RestoreListRequest
     | RestoreOptionsRequest | RestoreExecuteRequest | RestoreRetryRequest | DiscardRequest
 )
 
@@ -628,6 +637,19 @@ def _pi_session(payload: dict[str, object]) -> ServiceRequest:
                             _integer(payload["command_sequence"], "command_sequence", 1), binding)
 
 
+def _codex_session(payload: dict[str, object]) -> ServiceRequest:
+    _exact(payload, {"schema_version", "operation", "shell_id", "command_sequence", "binding"}, "Codex session")
+    raw = payload["binding"]
+    binding = None
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ValueError("invalid Codex binding")
+        _exact(raw, {"session_id", "session_file"}, "Codex binding")
+        binding = CodexBinding(_string(raw["session_id"], "session_id", MAX_ID_CHARS), _absolute(raw["session_file"], "session_file"))
+    return CodexSessionRequest(_id(payload["shell_id"], "shell_id", shell=True),
+                               _integer(payload["command_sequence"], "command_sequence", 1), binding)
+
+
 def _event(payload: dict[str, object], operation: Operation) -> ServiceRequest:
     common = {"schema_version", "operation", "shell_id", "capability", "identity", "sequence"}
     extra = {Operation.COMMAND_STARTED: {"command_sequence", "command"}, Operation.COMMAND_FINISHED: {"command_sequence", "exit_status"}, Operation.PROMPT_READY: {"cwd"}, Operation.CWD_CHANGED: {"cwd"}, Operation.EXPLICIT_EXIT: set()}[operation]
@@ -707,6 +729,7 @@ def _discard(payload: dict[str, object]) -> ServiceRequest:
 REQUEST_DECODERS: dict[Operation, Callable[[dict[str, object]], ServiceRequest]] = {
     Operation.REGISTER: _register,
     Operation.PI_SESSION: _pi_session,
+    Operation.CODEX_SESSION: _codex_session,
     Operation.COMMAND_STARTED: lambda p: _event(p, Operation.COMMAND_STARTED),
     Operation.COMMAND_FINISHED: lambda p: _event(p, Operation.COMMAND_FINISHED),
     Operation.PROMPT_READY: lambda p: _event(p, Operation.PROMPT_READY),
@@ -733,6 +756,10 @@ def _request_to_dict(request: ServiceRequest) -> dict[str, object]:
     elif isinstance(request, PiSessionRequest):
         binding = request.binding
         base.update(operation="pi_session", shell_id=request.shell_id, command_sequence=request.command_sequence,
+                    binding=None if binding is None else {"session_id": binding.session_id, "session_file": binding.session_file})
+    elif isinstance(request, CodexSessionRequest):
+        binding = request.binding
+        base.update(operation="codex_session", shell_id=request.shell_id, command_sequence=request.command_sequence,
                     binding=None if binding is None else {"session_id": binding.session_id, "session_file": binding.session_file})
     elif isinstance(request, EventRequest):
         base.update(operation=request.operation.value, shell_id=request.shell_id, capability=request.capability, identity=_identity_dict(request.identity), sequence=request.sequence)

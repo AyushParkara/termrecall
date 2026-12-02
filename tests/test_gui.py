@@ -44,6 +44,17 @@ def test_gtk_picker_search_select_review_and_launch(tmp_path, monkeypatch):
         picker.render_rows()
         assert len(picker.model) == 1
         picker.toggle_row(None, "0")
+        assert picker.count.get_text() == "1 of 2 shown · 1 selected"
+        picker.search.set_text("no-matching-conversations")
+        picker.render_rows()
+        assert picker.results.get_visible_child_name() == "empty"
+        assert picker.count.get_text() == "0 of 2 shown · 1 selected (1 hidden)"
+        picker.search.set_text("pi pagination")
+        picker.render_rows()
+        picker.clear_selection()
+        assert not picker.model["0"][0]
+        assert not picker.restore.get_sensitive()
+        picker.toggle_row(None, "0")
 
         def respond(title, response):
             def find_dialog():
@@ -80,7 +91,7 @@ def test_gtk_captured_workspace_asks_for_exact_action_and_final_approval(tmp_pat
     class FixtureController(CaptureController):
         def submit(self, plan):
             submitted.append(plan)
-            return RestoreResultResponse("workspace", "attempt", (), (), RestoreResultSummary(1, 0, 0, 0, 0, 0))
+            return RestoreResultResponse("workspace", "attempt", (), (), RestoreResultSummary(2, 0, 0, 0, 0, 0))
 
         def workspace(self):
             return RestoreListResponse("workspace", (), ())
@@ -97,9 +108,15 @@ def test_gtk_captured_workspace_asks_for_exact_action_and_final_approval(tmp_pat
         "item", "shell", SafeExternalText.catalog("previous_boot"), RestorationLevel.PARTIAL,
         str(tmp_path), None, None, False, bound_session_id="pi-exact", agent_tool="pi",
     )
+    plain = RecoveryItemView(
+        "plain", "plain-shell", SafeExternalText.catalog("previous_boot"), RestorationLevel.PARTIAL,
+        str(tmp_path), None, None, False,
+    )
     try:
-        picker.set_workspace(RestoreListResponse("workspace", (item,), ()))
-        picker.toggle_row(None, "0")
+        picker.set_workspace(RestoreListResponse("workspace", (item, plain), ()))
+        assert picker.select_visible.get_visible()
+        picker.select_visible.clicked()
+        assert picker.selected == {"item", "plain"}
 
         def answer_dialog():
             for window in gtk.Window.list_toplevels():
@@ -107,11 +124,14 @@ def test_gtk_captured_workspace_asks_for_exact_action_and_final_approval(tmp_pat
                     continue
                 widgets = tuple(all_widgets(window.get_content_area()))
                 if window.get_title() == "Choose what each tab opens":
-                    next(widget for widget in widgets if isinstance(widget, gtk.ComboBoxText)).set_active(1)
+                    (selector,) = (widget for widget in widgets if isinstance(widget, gtk.ComboBoxText))
+                    selector.set_active(1)
                     window.response(gtk.ResponseType.OK)
                 elif window.get_title() == "Review restore":
                     assert not submitted
-                    assert any("pi-exact" in widget.get_text() for widget in widgets if isinstance(widget, gtk.Label))
+                    labels = [widget.get_text() for widget in widgets if isinstance(widget, gtk.Label)]
+                    assert any("pi-exact" in label for label in labels)
+                    assert "Open directory only" in labels
                     window.response(gtk.ResponseType.OK)
                 elif window.get_title() == "Restore results":
                     window.response(gtk.ResponseType.CANCEL)
@@ -124,5 +144,6 @@ def test_gtk_captured_workspace_asks_for_exact_action_and_final_approval(tmp_pat
         while picker.busy and glib.get_monotonic_time() < deadline:
             gtk.main_iteration_do(True)
         assert [plan.request.approved_item_ids for plan in submitted] == [("item",)]
+        assert [plan.request.selected_item_ids for plan in submitted] == [("item", "plain")]
     finally:
         picker.window.destroy()

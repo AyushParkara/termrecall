@@ -50,6 +50,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
+from threading import Lock
 from typing import Iterable, Iterator, Mapping, Protocol
 
 
@@ -1235,10 +1236,9 @@ _NON_AGENT_DOTDIRS = {
 }
 import time as _time
 
-# Cache list_sessions results keyed by home path; invalidated by mtime of the
-# home dir's parent (cheap stat).  Prevents re-scanning 300+ files on every
-# per-item find_sessions_for_cwd call during a single restore.
-_SESSION_CACHE: dict[tuple, list[SessionRecord]] = {}
+# Share the catalog scan between concurrent restores for the same cache key.
+_SESSION_CACHE: dict[tuple, tuple[float, list[SessionRecord]]] = {}
+_SESSION_CACHE_LOCK = Lock()
 _SESSION_CACHE_TTL = 5.0  # seconds; a restore runs in well under this
 
 
@@ -1364,10 +1364,10 @@ def list_sessions(
 
 
 def _list_sessions_cached(home_path: Path) -> list[SessionRecord]:
-    """Cached list_sessions over the full home, so a single restore (which
-    calls find_sessions_for_cwd once per item) does not re-scan 300+ files
-    each time.  The key includes the home mtime and the discovered store roots
-    so a freshly-written session or a configuration change invalidates it.
+    """Reuse a full catalog scan across lookups for the same home.
+
+    The key includes the home mtime and discovered Pi store roots.
+    The TTL bounds staleness for writes inside an unchanged store.
     """
     try:
         mtime = home_path.stat().st_mtime
@@ -1378,12 +1378,17 @@ def _list_sessions_cached(home_path: Path) -> list[SessionRecord]:
     except (OSError, ValueError):
         roots = ()
     cache_key = (str(home_path), mtime, roots)
-    cached = _SESSION_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    records = list_sessions(home=lambda: home_path)
-    _SESSION_CACHE[cache_key] = records
-    return records
+    with _SESSION_CACHE_LOCK:
+        now = _time.monotonic()
+        cached = _SESSION_CACHE.get(cache_key)
+        if cached is not None and now - cached[0] < _SESSION_CACHE_TTL:
+            return cached[1]
+        records = list_sessions(home=lambda: home_path)
+        expired = [key for key, (stamp, _) in _SESSION_CACHE.items() if now - stamp >= _SESSION_CACHE_TTL]
+        for key in expired:
+            del _SESSION_CACHE[key]
+        _SESSION_CACHE[cache_key] = (now, records)
+        return records
 
 
 def sort_records_by_activity(records: Iterable[SessionRecord]) -> list[SessionRecord]:

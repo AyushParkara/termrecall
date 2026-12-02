@@ -16,6 +16,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from termrecall.installer_probe import has_private_write_access
+
 from termrecall.model import (
     SCHEMA_VERSION,
     Outcome,
@@ -488,8 +490,8 @@ class SnapshotStore:
             problem = "owner"
         elif private and mode != 0o700:
             problem = "mode must be 0700"
-        elif not private and mode & 0o022:
-            problem = "mode must not be group or world writable"
+        elif not private and not has_private_write_access(fd, metadata):
+            problem = "mode must grant write access only to the owner or a verified private user group"
         if problem is not None:
             raise UnsafeStatePath(f"unsafe state directory {label} {problem}")
 

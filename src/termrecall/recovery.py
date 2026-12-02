@@ -15,6 +15,7 @@ from pathlib import Path
 
 from termrecall.adapters.base import LaunchAction, LaunchItem, TerminalAdapter
 from termrecall.adapters.registry import SUPPORTED_ADAPTERS
+from termrecall.codex_capture import resolve_bound_codex
 from termrecall.pi_capture import resolve_bound_pi
 from termrecall.classifier import _parse_one_simple_command
 from termrecall.model import (
@@ -43,6 +44,15 @@ def captured_agent_tool(command: CommandRecord | None) -> str:
     except ValueError:
         return ""
     return name if name in {"pi", "codex", "opencode", "hermes", "claude", "omp"} else ""
+
+
+def bound_agent_argv(shell: ShellRecord, tool: str, home: Path) -> tuple[str, ...]:
+    """Return native argv only for a verified saved conversation."""
+    if tool == "pi":
+        return resolve_bound_pi(shell.pi_binding, home)
+    if tool == "codex":
+        return resolve_bound_codex(shell.codex_binding, home)
+    return ()
 
 
 def reviewed_replay_display(command: CommandRecord | None) -> RedactedDisplay | None:
@@ -323,9 +333,9 @@ def build_attempt(
                 approved_command = candidate.resume_command
         if item_id in approved and command is not None and command.active:
             if tool:
-                if (item_id not in choices and stored.shell.adapter == "gnome-terminal"
-                        and supports_native_argv and not directory_warning and tool == "pi"):
-                    native_argv = resolve_bound_pi(stored.shell.pi_binding, home) or None
+                if (item_id not in choices and stored.shell.adapter in {"gnome-terminal", "kitty"}
+                        and supports_native_argv and not directory_warning):
+                    native_argv = bound_agent_argv(stored.shell, tool, home) or None
                 if item_id not in choices and (not native_argv or executable_resolver(native_argv[0]) is None):
                     unavailable_resume.add(item_id)
                     continue
@@ -335,7 +345,7 @@ def build_attempt(
                     missing_executable.add(item_id)
                 else:
                     approved_command = command.executable
-        launches.append(LaunchItem(item_id, directory, approved_command, native_argv))
+        launches.append(LaunchItem(item_id, directory, approved_command, native_argv, stored.shell.placement))
 
     attempt_id = derive_attempt_id(
         record.workspace_id,

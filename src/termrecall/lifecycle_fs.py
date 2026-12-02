@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import ContextManager, Sequence
 
+from termrecall.installer_probe import has_private_write_access
+
 from termrecall.installer_contract import (
     BeforeImage,
     LockInfrastructurePlan,
@@ -164,8 +166,8 @@ def _validate_parent_fd(parent_fd: int, uid: int) -> None:
         raise UnsafeLifecyclePath("parent is not a directory")
     if st.st_uid != uid:
         raise UnsafeLifecyclePath("parent is owned by a foreign user")
-    if st.st_mode & 0o022:
-        raise UnsafeLifecyclePath("parent is group or other writable")
+    if not has_private_write_access(parent_fd, st):
+        raise UnsafeLifecyclePath("parent is writable outside a verified private user group")
 
 
 def ensure_parent_directory(path: Path, uid: int) -> None:
@@ -951,14 +953,8 @@ def _open_source_parent(tree: QuarantinedTree, uid: int) -> tuple[int, NodeIdent
     src_parent_path = tree.quarantine_parent.parent
     parent_fd, _ = _open_dir_chain(src_parent_path)
     try:
-        st = os.fstat(parent_fd)
-        if not stat.S_ISDIR(st.st_mode):
-            raise UnsafeLifecyclePath("source parent is not a directory")
-        if st.st_uid != uid:
-            raise UnsafeLifecyclePath("source parent is foreign-owned")
-        if st.st_mode & 0o022:
-            raise UnsafeLifecyclePath("source parent is group or other writable")
-        return parent_fd, _identity(st)
+        _validate_parent_fd(parent_fd, uid)
+        return parent_fd, _identity(os.fstat(parent_fd))
     except BaseException:
         os.close(parent_fd)
         raise

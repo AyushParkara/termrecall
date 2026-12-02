@@ -63,6 +63,7 @@ class SetupRequest:
     probe_request: bytes | None
     probe_plan: bytes | None
     probe_plan_digest: str | None
+    layout: DesiredState = DesiredState.PRESERVE
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +72,7 @@ class IntegrationSetupRequest:
     bash: DesiredState
     autostart: DesiredState
     chooser: DesiredState
+    layout: DesiredState = DesiredState.PRESERVE
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +155,7 @@ class InstallManifest:
     chooser: ChooserOwnership
     rollback_images: tuple[BeforeImage, ...]
     bash_backup: OwnedObject | None
+    layout_enabled: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,7 +251,7 @@ def _require_type(value: object, expected: type, name: str) -> None:
 def validate_setup_request(request: SetupRequest) -> SetupRequest:
     _require_type(request.mode, SetupMode, "mode")
     _require_type(request.dry_run, bool, "dry_run")
-    for name in ("bash", "autostart", "chooser"):
+    for name in ("bash", "autostart", "chooser", "layout"):
         _require_type(getattr(request, name), DesiredState, name)
     if not isinstance(request.source_root, Path):
         raise TypeError("source_root must be Path")
@@ -260,13 +263,13 @@ def validate_setup_request(request: SetupRequest) -> SetupRequest:
             _require_type(value, bytes, name)
     if request.probe_plan_digest is not None:
         _require_type(request.probe_plan_digest, str, "probe_plan_digest")
-    states = (request.bash, request.autostart, request.chooser)
+    states = (request.bash, request.autostart, request.chooser, request.layout)
     valid = (
         request.mode in {SetupMode.INTERACTIVE, SetupMode.FULL}
         or (request.mode is SetupMode.NO_AUTOSTART and request.autostart is not DesiredState.ENABLE)
         or (
             request.mode in {SetupMode.COMMANDS_ONLY, SetupMode.UPGRADE}
-            and states == (DesiredState.PRESERVE,) * 3
+            and states == (DesiredState.PRESERVE,) * 4
         )
     )
     if not valid:
@@ -276,7 +279,7 @@ def validate_setup_request(request: SetupRequest) -> SetupRequest:
 
 def validate_integration_setup_request(request: IntegrationSetupRequest) -> IntegrationSetupRequest:
     _require_type(request.dry_run, bool, "dry_run")
-    for name in ("bash", "autostart", "chooser"):
+    for name in ("bash", "autostart", "chooser", "layout"):
         _require_type(getattr(request, name), DesiredState, name)
     return request
 
@@ -298,7 +301,10 @@ def _canonical_json(value: object) -> bytes:
 def manifest_to_bytes(value: InstallManifest) -> bytes:
     if value.schema_version != MANIFEST_SCHEMA:
         raise ValueError("unsupported manifest schema")
-    raw = _canonical_json(asdict(value))
+    fields = asdict(value)
+    if value.layout_enabled is None:
+        del fields["layout_enabled"]
+    raw = _canonical_json(fields)
     if len(raw) > MAX_PAYLOAD_BYTES:
         raise ValueError("manifest exceeds 65,536 bytes")
     return raw
@@ -428,6 +434,8 @@ def manifest_from_bytes(raw: bytes, paths: LifecyclePaths, uid: int) -> InstallM
     if type(value) is not dict:
         raise ValueError("manifest must be an object")
     keys = {"schema_version", "installer_version", "application_version", "install_id", "generation_id", "roots", "marker", "owned", "created_parents", "bash_enabled", "autostart_enabled", "chooser", "rollback_images", "bash_backup"}
+    if "layout_enabled" in value:
+        keys.add("layout_enabled")
     _exact_keys(value, keys, "manifest")
     if type(value["schema_version"]) is not int or value["schema_version"] != MANIFEST_SCHEMA:
         raise ValueError("unsupported manifest schema")
@@ -465,7 +473,8 @@ def manifest_from_bytes(raw: bytes, paths: LifecyclePaths, uid: int) -> InstallM
     rollback = tuple(_decode_before(item) for item in _sequence(value["rollback_images"], "rollback_images"))
     created_parents = tuple(_path(item, "created parent") for item in _sequence(value["created_parents"], "created_parents"))
     bash_backup = None if value["bash_backup"] is None else _decode_owned(value["bash_backup"])
-    manifest = InstallManifest(MANIFEST_SCHEMA, installer_version, application_version, install_id, generation_id, roots, marker, owned, created_parents, _boolean(value["bash_enabled"], "bash_enabled"), _boolean(value["autostart_enabled"], "autostart_enabled"), chooser, rollback, bash_backup)
+    layout_enabled = _boolean(value["layout_enabled"], "layout_enabled") if "layout_enabled" in value else None
+    manifest = InstallManifest(MANIFEST_SCHEMA, installer_version, application_version, install_id, generation_id, roots, marker, owned, created_parents, _boolean(value["bash_enabled"], "bash_enabled"), _boolean(value["autostart_enabled"], "autostart_enabled"), chooser, rollback, bash_backup, layout_enabled)
     owned_by_path = {item.path: item for item in owned}
     if len(owned_by_path) != len(owned) or len({item.path for item in rollback}) != len(rollback) or len(set(created_parents)) != len(created_parents):
         raise ValueError("duplicate owned, rollback, or parent path")

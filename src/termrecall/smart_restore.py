@@ -27,7 +27,7 @@ def terminal_text(text: str) -> str:
     return "".join(character if character.isprintable() else ascii(character)[1:-1] for character in text)
 
 
-def _heading(text: str, stdout: TextIO) -> str:
+def terminal_heading(text: str, stdout: TextIO) -> str:
     if stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM", "dumb") != "dumb":
         return f"\x1b[1;36m{text}\x1b[0m"
     return text
@@ -38,11 +38,11 @@ def _page_size(stdout: TextIO) -> int:
         lines = os.get_terminal_size(stdout.fileno()).lines
     except (OSError, ValueError):
         return PAGE_SIZE
-    return max(4, min(PAGE_SIZE, (lines - 7) // 3))
+    return max(4, min(PAGE_SIZE, (lines - 9) // 3))
 
 
 def _render_page(
-    rows: Sequence[RestoreCandidate], page: int, size: int, query: str, stdout: TextIO,
+    rows: Sequence[RestoreCandidate], page: int, size: int, query: str, stdout: TextIO, *, label: str,
 ) -> None:
     visible, total = paginate(rows, page=page, page_size=size)
     print(file=stdout)
@@ -54,7 +54,7 @@ def _render_page(
     pages = (total + size - 1) // size
     start = (page - 1) * size + 1
     end = min(page * size, total)
-    print(f"  {_heading(f'Sessions {start}–{end} of {total}', stdout)}  ·  Page {page}/{pages}", file=stdout)
+    print(f"  {terminal_heading(f'{label} {start}–{end} of {total}', stdout)}  ·  Page {page}/{pages}", file=stdout)
     for offset, candidate in enumerate(visible, 1):
         number = start + offset - 1
         tool = {"pi": "Pi", "codex": "Codex", "opencode": "OpenCode", "hermes": "Hermes"}.get(
@@ -63,9 +63,9 @@ def _render_page(
         age = relative_time(candidate.last_activity)
         availability = "  ·  Directory only" if candidate.unavailable_reason else ""
         print(f"  {number:>3}  {tool}  ·  {age}{availability}", file=stdout)
-        print(f"       {terminal_text(candidate.cwd)}", file=stdout)
         if preview := clean_preview(candidate.title or candidate.summary):
             print(f"       {preview}", file=stdout)
+        print(f"       {terminal_text(candidate.cwd)}", file=stdout)
 
 
 def selection_numbers(value: str, maximum: int) -> list[int] | None:
@@ -103,12 +103,14 @@ def select_candidates(
     filtered = list(candidates)
     page, query_text = 1, ""
     size = _page_size(stdout)
-    heading = "Captured workspace" if candidates and candidates[0].source == "capture" else "Saved conversations"
-    print(f"\n  {_heading(heading, stdout)}", file=stdout)
-    print("  Search by tool, folder, date, or text. Select by number (1,2,5).", file=stdout)
-    print("  n next  ·  p back  ·  reset  ·  help  ·  q cancel", file=stdout)
+    is_capture = bool(candidates and candidates[0].source == "capture")
+    heading, label = ("Captured workspace", "Tabs") if is_capture else ("Saved conversations", "Sessions")
+    item = "tab" if is_capture else "session"
+    print(f"\n  {terminal_heading(heading, stdout)}", file=stdout)
+    print(f"  Enter {item} numbers such as 1,2,5, or search by tool, folder, date, or text.", file=stdout)
+    print("  n Next page  ·  p Previous page  ·  reset Clear search  ·  help  ·  q Cancel", file=stdout)
     while True:
-        _render_page(filtered, page, size, query_text, stdout)
+        _render_page(filtered, page, size, query_text, stdout, label=label)
         print("\n  Search or select > ", end="", file=stdout, flush=True)
         answer = stdin.readline()
         if not answer or not answer.strip():
@@ -177,11 +179,11 @@ def select_candidates(
 
 def approve_batch(rows: Sequence[tuple[str, str]], stdin: TextIO, stdout: TextIO) -> bool:
     noun = "tab" if len(rows) == 1 else "tabs"
-    print(f"\n{_heading(f'Open {len(rows)} {noun}?', stdout)}", file=stdout)
+    print(f"\n{terminal_heading(f'Open {len(rows)} {noun}?', stdout)}", file=stdout)
     for index, (action, directory) in enumerate(rows, 1):
         print(f"  {index}. {terminal_text(action)}", file=stdout)
         print(f"     {terminal_text(directory)}", file=stdout)
-    print("Proceed? [y/N] ", end="", file=stdout, flush=True)
+    print("Type y to open, or press Enter to cancel [y/N] ", end="", file=stdout, flush=True)
     return stdin.readline().strip().casefold() in {"y", "yes"}
 
 

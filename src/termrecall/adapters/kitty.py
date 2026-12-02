@@ -2,8 +2,8 @@
 
 """Kitty adapter (verified on kitty 0.32.2, X11, with other kitty windows open).
 
-All launchable items open as tabs of ONE new OS window, described by a kitty
-session read from stdin (`--session -`), so no file is left behind. `--detach`
+Launchable items open as tabs in a Kitty session read from stdin
+(`--session -`), grouped by saved window when available. `--detach`
 is required: without it the `kitty` process stays in the foreground while the
 window is open, and `subprocess.run` would kill the window when the timeout
 expires.
@@ -26,12 +26,23 @@ from termrecall.adapters.base import (
     AdapterCapabilities,
     LaunchAction,
     LaunchItem,
+    _CAPTURE_STARTUP,
     _COMMAND_WRAPPER,
+    _native_agent,
+    group_tabs,
 )
 from termrecall.model import Outcome, RestorationLevel
+from termrecall.lifecycle_integrations import bash_capture_enabled
 
 # Kitty launch must return promptly so restore requests cannot hang forever.
 DEFAULT_LAUNCH_TIMEOUT = 10.0
+
+# Kitty 0.32 drops empty quoted arguments from session files. When needed,
+# prefix each token and remove that prefix inside the fixed Bash wrapper.
+_PREFIXED_COMMAND_WRAPPER = (
+    'args=(); for arg; do args+=("${arg:1}"); done; set -- "${args[@]}"; '
+    + _COMMAND_WRAPPER
+)
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 Resolver = Callable[[str], str | None]
@@ -54,6 +65,7 @@ class _KittyLaunchAction(LaunchAction):
 
 class KittyAdapter:
     name = "kitty"
+    supports_native_argv = True
 
     def __init__(
         self,
@@ -75,7 +87,7 @@ class KittyAdapter:
         return AdapterCapabilities(
             tabs=True,
             directories=True,
-            windows=False,
+            windows=True,
             panes=False,
             scrollback=False,
             command_launch=True,
@@ -87,7 +99,7 @@ class KittyAdapter:
         if executable is None:
             return all_unavailable(items)
         actions: dict[int, LaunchAction] = {}
-        lines: list[str] = []
+        tabs: dict[int, tuple[str, ...]] = {}
         item_ids: list[str] = []
         levels: list[RestorationLevel] = []
         first_position: int | None = None
@@ -100,16 +112,32 @@ class KittyAdapter:
                 continue
             if first_position is None:
                 first_position = position
-            lines += ("new_tab", f"cd {_session_directory(str(item.cwd))}")
+            tab_lines = ["new_tab", f"cd {_session_directory(str(item.cwd))}"]
             if command:
-                tokens = ("bash", "-c", _COMMAND_WRAPPER, "bash", *command)
-                lines.append("launch " + " ".join(_shell_escape(token) for token in tokens))
+                if (item.native_argv is not None and (tool := _native_agent(command))
+                        and "" not in command and bash_capture_enabled()):
+                    tokens = ("bash", "--noprofile", "--rcfile", str(_CAPTURE_STARTUP),
+                              "-is", "--", str(item.cwd), tool, *command)
+                elif "" in command:
+                    tokens = ("bash", "-c", _PREFIXED_COMMAND_WRAPPER, "bash", *("x" + arg for arg in command))
+                else:
+                    tokens = ("bash", "-c", _COMMAND_WRAPPER, "bash", *command)
+                tab_lines.append("launch " + " ".join(_shell_escape(token) for token in tokens))
+            else:
+                # Kitty removes an empty tab when it parses the next new_tab.
+                tab_lines.append("launch")
+            tabs[position] = tuple(tab_lines)
             item_ids.append(item.item_id)
             levels.append(level_for(command))
         if first_position is not None:
+            sessions = [
+                "\n".join(line for position in window for line in tabs[position])
+                for window in group_tabs(items, tabs)
+            ]
             level = RestorationLevel.RECONSTRUCTED if RestorationLevel.RECONSTRUCTED in levels else RestorationLevel.PARTIAL
             actions[first_position] = _KittyLaunchAction(
-                tuple(item_ids), (executable, "--detach", "--session", "-"), level, (), "\n".join(lines) + "\n",
+                tuple(item_ids), (executable, "--detach", "--session", "-"), level, (),
+                "\nnew_os_window\n".join(sessions) + "\n",
             )
         return tuple(actions[position] for position in sorted(actions))
 

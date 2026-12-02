@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import shlex
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,6 +21,7 @@ from termrecall.backends import (
     resolve_candidates,
 )
 from termrecall.model import PiBinding
+from termrecall.smart_query import apply_query, parse_query
 
 
 def _write_codex_rollout(home: Path, session_id: str, cwd: str, *, ts: str = "2026-08-20T10:00:00Z",
@@ -261,6 +263,28 @@ def test_equal_ids_from_different_stores_are_distinct(tmp_path: Path, monkeypatc
     ]
 
 
+def test_late_transcript_activity_updates_saved_history_query_and_order(tmp_path: Path) -> None:
+    """New activity past the initial metadata changes both filtering and order."""
+    first, second = "a1b2c3d4e5f60718293a4b5c6d7e8f9001", "a1b2c3d4e5f60718293a4b5c6d7e8f9002"
+    _write_pi_session(tmp_path, first, "/work/api", stamp="2026-08-20T10:00:00Z",
+                      last="2026-08-20T10:10:00Z", prompt="first")
+    path = _write_pi_session(tmp_path, second, "/work/api", stamp="2026-08-20T09:00:00Z",
+                             last="2026-08-20T09:10:00Z", prompt="second")
+    now = datetime(2026, 8, 21, 12, tzinfo=timezone.utc)
+    assert [c.session_id for c in candidates_from_timestamp(tmp_path)] == [first, second]
+    with path.open("a") as handle:
+        handle.write(json.dumps({
+            "type": "message", "timestamp": "2026-08-21T09:30:00-04:00",
+            "message": {"role": "user", "content": "late activity"},
+        }) + "\n")
+
+    candidates = candidates_from_timestamp(tmp_path)
+    assert [c.session_id for c in candidates] == [second, first]
+    assert candidates[0].last_activity == "2026-08-21T13:30:00Z"
+    query = parse_query("2026-08-21", now=now)
+    assert [c.session_id for c in apply_query(candidates, query)] == [second]
+
+
 def test_resume_command_preserves_paths_with_spaces(monkeypatch) -> None:
     """A synthetic store path with spaces stays a single resume argument."""
     _stub_pi_probe(monkeypatch)
@@ -297,14 +321,24 @@ def test_mixed_sqlite_rows_pin_tool_store_and_full_id(tmp_path: Path, monkeypatc
 
 
 def test_item_id_is_composite_and_bounded() -> None:
+    from termrecall.model import MAX_ID_CHARS, Outcome, OutcomeKind
+
     short = candidate_item_id("pi", "default", "abc")
     assert short == "pi:default:abc"
     long_id = "a" * 400
     bounded = candidate_item_id("pi", "/some/store", long_id)
-    assert len(bounded) <= 160
+    assert len(bounded) <= MAX_ID_CHARS
     # Distinct long IDs never collapse to the same selection identity.
     assert bounded != candidate_item_id("pi", "/some/store", "a" * 399 + "b")
     assert candidate_item_id("pi", "/tmp/a", "b:c") != candidate_item_id("pi", "/tmp/a:b", "c")
+
+    store = "/" + "s" * (MAX_ID_CHARS - len("pi:/:abc"))
+    assert candidate_item_id("pi", store, "abc") == f"pi:{store}:abc"
+    first = candidate_item_id("pi", store + "1", "abc")
+    second = candidate_item_id("pi", store + "2", "abc")
+    assert first != second
+    assert Outcome(first, OutcomeKind.SUCCESS, "tab opened").item_id == first
+    assert Outcome(second, OutcomeKind.SUCCESS, "tab opened").item_id == second
 
 
 def test_unknown_activity_rows_stay_visible_after_dated_rows() -> None:

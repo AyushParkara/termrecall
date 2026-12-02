@@ -28,6 +28,23 @@ def test_adapter_name_is_ghostty() -> None:
     assert GhosttyAdapter(lambda _: EXECUTABLE).name == "ghostty"
 
 
+def test_known_layout_uses_new_tab_only_on_capable_ghostty(tmp_path, monkeypatch):
+    from termrecall.model import TerminalPlacement
+
+    items = [
+        LaunchItem("second", tmp_path, None, placement=TerminalPlacement("window-a", 1)),
+        LaunchItem("first", tmp_path, None, placement=TerminalPlacement("window-a", 0)),
+    ]
+    adapter = adapter_with_executable()
+    monkeypatch.setattr(adapter, "_supports_new_tab", lambda _: False, raising=False)
+    assert [a.item_ids for a in adapter.plan(items)] == [("second",), ("first",)]
+    monkeypatch.setattr(adapter, "_supports_new_tab", lambda _: True)
+    window, = adapter.plan(items)
+    assert window.item_ids == ("first", "second")
+    assert "--window-new-tab-position=end" in window.argv
+    assert not window.warnings
+
+
 def test_detect_uses_injected_executable_resolver() -> None:
     requested: list[str] = []
 

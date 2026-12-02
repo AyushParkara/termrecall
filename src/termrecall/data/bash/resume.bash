@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Startup for an approved native resume in a capture-enabled GNOME tab.
+# Startup for an approved native resume in a capture-enabled terminal tab.
 # Bash -is -- passes the directory, tool name and literal argv as parameters.
 __termrecall_resume_args=("$@")
 set --

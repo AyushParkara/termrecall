@@ -818,3 +818,62 @@ def test_claude_head_scan_is_bounded_for_large_files(tmp_path: Path) -> None:
     assert record.cwd == "/work/big"
     assert record.last_activity.startswith("2026-11-03T01:00:00")
     assert record.record_count <= 2000
+
+
+def test_find_sessions_for_cwd_cache_expires_instead_of_serving_stale_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session below an unchanged home mtime becomes visible after the TTL."""
+    from termrecall import sessions
+
+    sessions._SESSION_CACHE.clear()
+    (tmp_path / ".codex/sessions/2026/08/20").mkdir(parents=True)
+    clock = [1000.0]
+    monkeypatch.setattr(sessions._time, "monotonic", lambda: clock[0])
+    assert find_sessions_for_cwd("/srv/app", home=lambda: tmp_path) == []
+    _write_codex_rollout(tmp_path, "01a014ef-679a-7e53-9129-decaba38336f", "/srv/app")
+    clock[0] += 1.0  # One restore reuses the scan while it is still fresh.
+    assert find_sessions_for_cwd("/srv/app", home=lambda: tmp_path) == []
+    clock[0] += sessions._SESSION_CACHE_TTL
+    assert [r.session_id for r in find_sessions_for_cwd("/srv/app", home=lambda: tmp_path)] == [
+        "01a014ef-679a-7e53-9129-decaba38336f"
+    ]
+
+
+def test_concurrent_session_cache_readers_share_one_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from termrecall import sessions
+
+    entered = Event()
+    second_reader = Event()
+    second_scan = Event()
+    release = Event()
+    calls = []
+
+    def scan(**_):
+        calls.append(None)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+        else:
+            second_scan.set()
+        return []
+
+    def read():
+        second_reader.set()
+        return sessions._list_sessions_cached(tmp_path)
+
+    monkeypatch.setattr(sessions, "list_sessions", scan)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(sessions._list_sessions_cached, tmp_path)
+        try:
+            assert entered.wait(5)
+            second = pool.submit(read)
+            assert second_reader.wait(5)
+            assert not second_scan.wait(0.2)
+        finally:
+            release.set()
+        assert first.result() == second.result() == []
+    assert len(calls) == 1

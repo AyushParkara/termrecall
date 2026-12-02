@@ -26,6 +26,10 @@ Replace `/path/to/termrecall` with your checkout and the final arguments with th
 
 For saved conversation history, preview and install the commands-only mode, then run `termrecall restore`.
 
+The installer accepts group-writable destination folders when the owning group
+is a verified private user group. The dry run names an unsafe destination before
+installation. TermRecall does not change permissions on existing folders.
+
 ```bash
 ./install.sh --commands-only --dry-run
 ./install.sh --commands-only
@@ -34,6 +38,8 @@ termrecall restore
 
 Commands-only installation leaves the integration states as they are. A fresh commands-only installation can browse saved history immediately. Use full mode to enable Bash capture, Cinnamon autostart, and the chooser together.
 
+With Bash capture enabled and the Cinnamon service running, TermRecall also discovers already-open local Kitty Bash tabs and saves their working directories. Discovered tabs reopen at a shell prompt. Agent sessions in these tabs can be selected separately from saved history.
+
 ```bash
 ./install.sh --full
 ```
@@ -41,8 +47,8 @@ Commands-only installation leaves the integration states as they are. A fresh co
 ### Modes and integration states
 
 ```text
-./install.sh [--bash STATE] [--autostart STATE] [--chooser STATE]
-./install.sh MODE [--bash STATE] [--autostart STATE] [--chooser STATE] [--dry-run]
+./install.sh [--bash STATE] [--autostart STATE] [--chooser STATE] [--layout STATE]
+./install.sh MODE [--bash STATE] [--autostart STATE] [--chooser STATE] [--layout STATE] [--dry-run]
 MODE  := --full | --no-autostart | --commands-only | --upgrade
 STATE := enable | disable | preserve
 ```
@@ -105,7 +111,7 @@ autostart and the chooser. If the GUI cannot start, the terminal chooser opens.
 Public installed commands plan/apply only Bash, autostart, and chooser changes against the manifest-verified current installation. They never build, pip-install, create/switch/delete generations, or remove the application.
 
 ```bash
-termrecall setup --bash STATE --autostart STATE --chooser STATE [--dry-run]
+termrecall setup --bash STATE --autostart STATE --chooser STATE --layout STATE [--dry-run]
 termrecall autostart enable|disable
 termrecall chooser enable|disable
 termrecall doctor
@@ -113,9 +119,69 @@ termrecall doctor
 
 `setup` defaults every omitted state to `preserve` and rejects application modes, `--upgrade`, source/wheel/probe/descriptor flags, and positionals.
 
+## Preserve terminal windows and tab order
+
+The interactive installer asks whether to record terminal window membership
+and tab order. A fresh unattended install leaves layout capture off unless
+you pass `--layout enable` with `--full` or `--no-autostart`. Change the
+preference later with `termrecall setup --layout enable` or
+`termrecall setup --layout disable`. Bash capture must also be enabled.
+This preference controls new layout checkpoints. Existing snapshots can
+still be restored.
+
+Konsole supplies window and tab information over the local session bus.
+Kitty, GNOME Terminal, and XFCE Terminal require the integrations below.
+TermRecall can also restore saved Ghostty groups on GTK builds with
+`+new-tab` and `+new-window` support. Older Ghostty builds open separate
+windows. Automatic Ghostty layout capture is still unavailable.
+
+### Enable automatic layout capture in Kitty
+
+With Bash capture enabled, run `termrecall kitty-watcher-path` and add the
+printed path to your Kitty configuration:
+
+```conf
+watcher /absolute/path/to/termrecall/data/kitty/watcher.py
+```
+
+Open a new Kitty instance after adding the watcher. It publishes process IDs
+and window/tab positions to the private TermRecall runtime directory. The
+service checkpoints that placement alongside the working directories. The
+captured workspace picker then restores separate Kitty windows and their tab
+order. Kitty captures without placement open as one group. Split panes are
+restored as tabs.
+
+### Enable automatic layout capture in GNOME Terminal or XFCE Terminal
+
+Print the path to the packaged GTK 3 module with `termrecall gtk-layout-path`.
+Load it in a new terminal process after enabling layout capture. For example,
+to run a separate XFCE Terminal instance:
+
+```bash
+module=$(termrecall gtk-layout-path)
+GTK_MODULES="${GTK_MODULES:+$GTK_MODULES:}$module" xfce4-terminal --disable-server
+```
+
+GNOME Terminal loads the module in its D-Bus-activated terminal server. In
+your desktop session, set the activation environment before the server
+starts:
+
+```bash
+module=$(termrecall gtk-layout-path)
+export GTK_MODULES="${GTK_MODULES:+$GTK_MODULES:}$module"
+dbus-update-activation-environment --systemd GTK_MODULES
+```
+
+An already running terminal server needs to be restarted for that setting to
+take effect. The module activates only in GTK 3 GNOME Terminal and XFCE
+Terminal processes. It records PTY identifiers and tab positions in the
+private runtime directory. It does not read terminal output. The installer
+does not change the desktop session environment or third-party terminal
+configuration.
+
 ## Opt in to Pi session capture
 
-With Bash capture enabled and the TermRecall service running, open a newly captured GNOME Terminal tab and print the path of the packaged Pi extension.
+With Bash capture enabled and the TermRecall service running, open a newly captured GNOME Terminal or Kitty tab and print the path of the packaged Pi extension.
 
 ```bash
 termrecall pi-extension-path
@@ -128,6 +194,23 @@ pi -e '/absolute/path/printed/by/termrecall.js'
 ```
 
 This opts in for that Pi invocation. For ongoing use, explicitly install the reported JavaScript file in the `extensions` directory of your Pi agent configuration. Pi 1.6.1 discovers extensions under `~/.pi/agent/extensions` by default. Store sessions in a directory the TermRecall service can discover. If you use a custom session root, configure the same root for the service. The Pi extension is optional for saved history.
+
+## Opt in to Codex session capture
+
+Run `termrecall codex-hook-command` to print the command for a Codex
+`SessionStart` command hook. Add it to the Codex profile's `hooks.json`,
+enable hooks in the profile, and trust the hook in Codex.
+
+```json
+{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"<printed command>"}]}]}}
+```
+
+Use a foreground Codex session in a capture-enabled Bash tab. Shared Codex
+App Server sessions cannot identify the originating tab. On Codex 0.172.0,
+the tested profile uses `hooks = true` and `daemon_auto_start = false` under
+`[features]` in `config.toml`. The hook reports when a conversation begins
+its first turn. The picker offers exact resume after verifying the thread ID
+against an active rollout in the configured Codex store.
 
 ## Upgrade
 

@@ -11,7 +11,7 @@ from types import MappingProxyType
 from termrecall.adapters.registry import SUPPORTED_ADAPTERS
 from termrecall.classifier import _parse_one_simple_command, classify_command
 from termrecall.model import ProcessIdentity, ShellRecord, Snapshot, TerminationKind
-from termrecall.protocol import EventRequest, Operation, PiSessionRequest, RegisterRequest
+from termrecall.protocol import CodexSessionRequest, EventRequest, Operation, PiSessionRequest, RegisterRequest
 
 _CAPABILITY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 
@@ -114,7 +114,10 @@ def register_shell(
         None,
     )
     if same_shell and existing_shell.termination is None:
-        shell = replace(shell, command=existing_shell.command, pi_binding=existing_shell.pi_binding)
+        shell = replace(
+            shell, command=existing_shell.command, pi_binding=existing_shell.pi_binding,
+            placement=existing_shell.placement, codex_binding=existing_shell.codex_binding,
+        )
     capability = capability_factory()
     if any(
         existing.capability == capability
@@ -200,6 +203,24 @@ def bind_pi_session(state: EngineState, request: PiSessionRequest) -> EngineStat
     return EngineState(snapshot, state.registrations, generation)
 
 
+def bind_codex_session(state: EngineState, request: CodexSessionRequest) -> EngineState:
+    """Update the active command after verifying its foreground Codex process."""
+    _, shell = _find_shell(state.snapshot.shells, request.shell_id)
+    command = shell.command
+    if (shell.termination is not None or command is None or not command.active
+            or command.sequence != request.command_sequence):
+        raise ValueError("inactive command instance")
+    if _parse_one_simple_command(command.executable or command.display).executable != "codex":
+        raise ValueError("foreground command is not Codex")
+    if shell.codex_binding == request.binding:
+        return state
+    updated = replace(shell, codex_binding=request.binding)
+    generation = state.dirty_generation + 1
+    snapshot = replace(state.snapshot, generation=generation,
+                       shells=_replace_or_append_shell(state.snapshot.shells, updated))
+    return EngineState(snapshot, state.registrations, generation)
+
+
 def _reduce_shell(
     shell: ShellRecord, registration: Registration, request: EventRequest
 ) -> ShellRecord:
@@ -209,19 +230,19 @@ def _reduce_shell(
         if request.command_sequence <= registration.last_command_sequence:
             raise ValueError("command sequence rejected")
         command = classify_command(request.command, request.command_sequence).record
-        return replace(shell, command=command, pi_binding=None)
+        return replace(shell, command=command, pi_binding=None, codex_binding=None)
 
     if request.operation is Operation.COMMAND_FINISHED:
         if request.command_sequence is None:
             raise ValueError("command finish sequence missing")
         if shell.command is None or shell.command.sequence != request.command_sequence:
             raise ValueError("command sequence rejected")
-        return replace(shell, command=None, pi_binding=None)
+        return replace(shell, command=None, pi_binding=None, codex_binding=None)
 
     if request.operation is Operation.PROMPT_READY:
         if request.cwd is None:
             raise ValueError("prompt directory missing")
-        return replace(shell, cwd=request.cwd, command=None, pi_binding=None)
+        return replace(shell, cwd=request.cwd, command=None, pi_binding=None, codex_binding=None)
 
     if request.operation is Operation.CWD_CHANGED:
         if request.cwd is None:
@@ -229,7 +250,7 @@ def _reduce_shell(
         return replace(shell, cwd=request.cwd)
 
     if request.operation is Operation.EXPLICIT_EXIT:
-        return replace(shell, termination=TerminationKind.EXPLICIT_EXIT, pi_binding=None)
+        return replace(shell, termination=TerminationKind.EXPLICIT_EXIT, pi_binding=None, codex_binding=None)
 
     raise ValueError("unsupported lifecycle operation")
 

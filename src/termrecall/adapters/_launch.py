@@ -7,11 +7,14 @@ from __future__ import annotations
 import shlex
 import subprocess
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 
 from termrecall.adapters.base import LaunchAction, LaunchItem
 from termrecall.model import Outcome, OutcomeKind, RestorationLevel
 
 UNAVAILABLE_WARNING = "terminal executable unavailable"
+FOREGROUND_LAUNCH_TIMEOUT = 5.0
+_FOREGROUND_LAUNCH_WORKERS = 8
 
 Resolver = Callable[[str], str | None]
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -99,6 +102,18 @@ def execute_actions(
             for i in action.item_ids
         )
     return tuple(outcomes)
+
+
+def execute_foreground_actions(
+    actions: Sequence[LaunchAction],
+    run: Callable[[LaunchAction], subprocess.CompletedProcess[str]],
+) -> tuple[Outcome, ...]:
+    """Observe independent window launches concurrently, with bounded fan-out."""
+    def execute_one(action: LaunchAction) -> tuple[Outcome, ...]:
+        return execute_actions((action,), run, foreground_launcher=True)
+
+    with ThreadPoolExecutor(max_workers=_FOREGROUND_LAUNCH_WORKERS) as executor:
+        return tuple(outcome for outcomes in executor.map(execute_one, actions) for outcome in outcomes)
 
 
 def run_foreground_launcher(

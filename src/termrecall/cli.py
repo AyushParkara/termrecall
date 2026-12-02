@@ -74,6 +74,9 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("status", help="show service and durability status")
     commands.add_parser("snapshot", help="synchronously save current state")
     commands.add_parser("pi-extension-path", help="print the installed Pi capture extension path")
+    commands.add_parser("kitty-watcher-path", help="print the installed Kitty layout watcher path")
+    commands.add_parser("gtk-layout-path", help="print the installed GTK 3 terminal layout module path")
+    commands.add_parser("codex-hook-command", help="print the command for the optional Codex SessionStart hook")
     commands.add_parser("list", help="list recoverable terminal items")
     gui = commands.add_parser("gui", help="open the desktop restore picker")
     gui_mode = gui.add_mutually_exclusive_group()
@@ -101,6 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--bash", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore)
     setup.add_argument("--autostart", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore)
     setup.add_argument("--chooser", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore)
+    setup.add_argument("--layout", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore)
     setup.add_argument("--dry-run", action="store_true", help="render the integration plan without writing")
     autostart = commands.add_parser("autostart", help="enable or disable the Cinnamon autostart entry")
     autostart.add_argument("setting", choices=("enable", "disable"))
@@ -529,6 +533,8 @@ def _restore_from_timestamp(args: argparse.Namespace, stdin: TextIO, stdout: Tex
 
 
 def _bare_restore(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
+    from termrecall.smart_restore import terminal_heading
+
     if not stdin.isatty() or not _capture_socket_available():
         return _restore_from_timestamp(args, stdin, stdout, stderr)
     try:
@@ -540,17 +546,25 @@ def _bare_restore(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stder
         return _restore_from_timestamp(args, stdin, stdout, stderr)
 
     count = len(listed.items)
-    print("\n  TermRecall", file=stdout)
-    print(f"  1  Captured workspace · {count} {'tab' if count == 1 else 'tabs'}", file=stdout)
-    print("  2  Saved conversations", file=stdout)
-    print("\n  Restore source [1, 2, q] ", end="", file=stdout, flush=True)
-    choice = stdin.readline().strip().casefold()
-    if choice == "1":
-        return _restore(args, client, stdin, stdout, stderr, listed=listed, smart_picker=True)
-    if choice == "2":
-        return _restore_from_timestamp(args, stdin, stdout, stderr)
-    print("Restore cancelled.", file=stderr)
-    return EXIT_REFUSED
+    print(f"\n  {terminal_heading('TermRecall', stdout)}", file=stdout)
+    print(f"\n  1  Captured workspace · {count} {'tab' if count == 1 else 'tabs'}", file=stdout)
+    print("     Reopen tabs from your last capture.", file=stdout)
+    print("\n  2  Saved conversations", file=stdout)
+    print("     Resume conversations from your local agent history.", file=stdout)
+    while True:
+        print("\n  Choose a source [1, 2, q to cancel] ", end="", file=stdout, flush=True)
+        choice = stdin.readline().strip().casefold()
+        if choice == "1":
+            result = _restore(args, client, stdin, stdout, stderr, listed=listed, smart_picker=True)
+            if result in (EXIT_OK, EXIT_WARNING):
+                print("\n  To browse saved conversations, run termrecall restore --backend timestamp.", file=stdout)
+            return result
+        if choice == "2":
+            return _restore_from_timestamp(args, stdin, stdout, stderr)
+        if choice in {"", "q"}:
+            print("Restore cancelled.", file=stderr)
+            return EXIT_REFUSED
+        print("Enter 1, 2, or q.", file=stderr)
 
 
 def _restore(
@@ -968,7 +982,9 @@ async def run_login_coordinator(
 def _production_server(paths: XDGPaths, *, state_root: Path | None = None) -> object:
     from termrecall.adapters.registry import create_adapter, detect_adapter
     from termrecall.checkpoint import CheckpointManager
+    from termrecall.lifecycle_integrations import capture_settings
     from termrecall.model import Snapshot
+    from termrecall.processes import discover_terminal_shells
     from termrecall.server import TermRecallServer
     from termrecall.state import EngineState
     from termrecall.store import SnapshotStore
@@ -997,6 +1013,14 @@ def _production_server(paths: XDGPaths, *, state_root: Path | None = None) -> ob
         store, lambda: server.state.snapshot, time.monotonic, asyncio.sleep,
         durable_generation=snapshot.generation,
     )
+    def discover(uid: int, boot_id: str):
+        bash_enabled, layout_enabled = capture_settings()
+        if not bash_enabled:
+            return ()
+        return discover_terminal_shells(
+            uid, boot_id, runtime_dir=paths.runtime_dir, layout_enabled=layout_enabled,
+        )
+
     server = TermRecallServer(
         paths.runtime_dir / "service.sock",
         os.getuid(),
@@ -1004,6 +1028,8 @@ def _production_server(paths: XDGPaths, *, state_root: Path | None = None) -> ob
         checkpoints,
         store,
         adapter=create_adapter(detect_adapter(shutil.which) or "gnome-terminal", shutil.which),
+        restore_adapter_factory=lambda name: create_adapter(name, shutil.which),
+        discover_shells=discover,
     )
     return server
 
@@ -1161,6 +1187,7 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
             bash=DesiredState(args.bash),
             autostart=DesiredState(args.autostart),
             chooser=DesiredState(args.chooser),
+            layout=DesiredState(args.layout),
         )
         return run_integration_setup(request, stdout, stderr)
     if args.command == "autostart":
@@ -1189,6 +1216,17 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         from termrecall.pi_capture import extension_path
 
         print(extension_path(), file=stdout)
+        return EXIT_OK
+    if args.command in {"kitty-watcher-path", "gtk-layout-path"}:
+        from termrecall.lifecycle_integrations import stable_installed_path
+
+        resource = "data/kitty/watcher.py" if args.command == "kitty-watcher-path" else "libexec/termrecall-vte-layout.so"
+        print(stable_installed_path(Path(__file__).resolve().parent / resource), file=stdout)
+        return EXIT_OK
+    if args.command == "codex-hook-command":
+        from termrecall.codex_capture import hook_command
+
+        print(hook_command(), file=stdout)
         return EXIT_OK
     if args.command == "restore":
         if args.backend == "timestamp":

@@ -24,6 +24,12 @@ class build_py(_build_py):
             check=True,
         )
         output.chmod(0o755)
+        module = source.with_name("termrecall-vte-layout.c")
+        subprocess.run(
+            [*compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+             str(module), "-o", str(output.with_name("termrecall-vte-layout.so")), "-ldl"],
+            check=True,
+        )
 
 
 class BinaryDistribution(Distribution):

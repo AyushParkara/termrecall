@@ -56,25 +56,36 @@ class Picker:
         self.history = ()
         self.workspace = None
         self.selected = set()
+        self.visible_ids = set()
+        self.total_rows = 0
         self.retry_id = None
         self.busy = False
         self.window = gtk.Window(title="TermRecall")
-        self.window.set_default_size(940, 550)
+        self.window.set_default_size(940, 600)
         self.window.connect("destroy", self.close)
         header = gtk.HeaderBar(title="TermRecall", show_close_button=True)
         self.window.set_titlebar(header)
 
-        content = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=14, margin=18)
+        content = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=12, margin=20)
         self.window.add(content)
         controls = gtk.Box(spacing=12)
         content.pack_start(controls, False, False, 0)
-        self.source = gtk.ComboBoxText()
-        self.source.append("history", "Saved Conversations")
-        self.source.append("capture", "Last Workspace")
-        self.source.set_active_id("capture" if workspace_first else "history")
-        self.source.connect("changed", self.change_source)
-        controls.pack_start(self.source, False, False, 0)
-        self.search = gtk.SearchEntry(placeholder_text="Search tool, folder, date, or conversation")
+        self.sources = gtk.Box()
+        self.sources.get_style_context().add_class("linked")
+        self.history_source = gtk.RadioButton.new_with_label_from_widget(None, "Saved conversations")
+        self.capture_source = gtk.RadioButton.new_with_label_from_widget(self.history_source, "Captured workspace")
+        for button, description in (
+            (self.history_source, "Reopen conversations from local coding agent history"),
+            (self.capture_source, "Recover captured terminal tabs and their working directories"),
+        ):
+            button.set_mode(False)
+            button.set_tooltip_text(description)
+            self.sources.pack_start(button, False, False, 0)
+        self.capture_source.set_active(workspace_first)
+        controls.pack_start(self.sources, False, False, 0)
+        self.search = gtk.SearchEntry()
+        self.search.get_accessible().set_name("Search restore items")
+        self.update_search_placeholder()
         self.search.connect("search-changed", lambda *_: self.render_rows())
         controls.pack_start(self.search, True, True, 0)
         self.reload = gtk.Button(label="Refresh")
@@ -83,12 +94,15 @@ class Picker:
 
         self.model = gtk.ListStore(bool, str, str, str, str, str)
         table = gtk.TreeView(model=self.model, enable_search=False, headers_visible=True)
-        toggle = gtk.CellRendererToggle(activatable=True)
+        toggle = gtk.CellRendererToggle(activatable=True, xpad=10)
         toggle.connect("toggled", self.toggle_row)
-        table.append_column(gtk.TreeViewColumn("Pick", toggle, active=0))
-        columns = (("Tool", 84), ("Conversation / activity", 230), ("Directory", 220), ("Last activity", 100))
+        table.append_column(gtk.TreeViewColumn("Select", toggle, active=0))
+        columns = (("Tool", 100), ("Conversation or action", 190), ("Folder", 195), ("Last activity", 102))
         for index, (name, width) in enumerate(columns, 1):
-            cell = gtk.CellRendererText(ellipsize=2 if index == 3 else 3)
+            cell = gtk.CellRendererText(
+                ellipsize=2 if index == 3 else 3, xpad=6, ypad=7,
+                weight=600 if index == 2 else 400,
+            )
             column = gtk.TreeViewColumn(name, cell, text=index)
             column.set_resizable(True)
             column.set_min_width(width)
@@ -97,15 +111,33 @@ class Picker:
         table.connect("row-activated", lambda _, path, __: self.toggle_row(None, path))
         scroll = gtk.ScrolledWindow(shadow_type=gtk.ShadowType.IN)
         scroll.add(table)
-        content.pack_start(scroll, True, True, 0)
+        self.results = gtk.Stack(transition_type=gtk.StackTransitionType.NONE)
+        self.results.add_named(scroll, "rows")
+        self.empty = gtk.Label(xalign=0.5, yalign=0.5, wrap=True, margin=20)
+        self.empty.get_style_context().add_class("dim-label")
+        self.results.add_named(self.empty, "empty")
+        content.pack_start(self.results, True, True, 0)
 
+        feedback = gtk.Box(spacing=9)
+        content.pack_start(feedback, False, False, 0)
+        self.spinner = gtk.Spinner()
+        self.spinner.set_no_show_all(True)
+        feedback.pack_start(self.spinner, False, False, 0)
         self.status = gtk.Label(xalign=0, wrap=True)
-        content.pack_start(self.status, False, False, 0)
+        feedback.pack_start(self.status, True, True, 0)
+        content.pack_start(gtk.Separator(orientation=gtk.Orientation.HORIZONTAL), False, False, 0)
         footer = gtk.Box(spacing=12)
         content.pack_start(footer, False, False, 0)
         self.count = gtk.Label(xalign=0)
         footer.pack_start(self.count, True, True, 0)
-        self.restore = gtk.Button(label="Restore Selected…")
+        self.select_visible = gtk.Button(label="Select shown")
+        self.select_visible.set_no_show_all(True)
+        self.select_visible.connect("clicked", self.select_shown)
+        footer.pack_start(self.select_visible, False, False, 0)
+        self.clear = gtk.Button(label="Clear selection")
+        self.clear.connect("clicked", self.clear_selection)
+        footer.pack_start(self.clear, False, False, 0)
+        self.restore = gtk.Button(label="Review selection…")
         self.restore.get_style_context().add_class("suggested-action")
         self.restore.connect("clicked", self.review)
         footer.pack_end(self.restore, False, False, 0)
@@ -113,6 +145,9 @@ class Picker:
         self.retry.set_no_show_all(True)
         self.retry.connect("clicked", self.review_retry)
         footer.pack_end(self.retry, False, False, 0)
+        self.history_source.connect("toggled", self.change_source)
+        self.capture_source.connect("toggled", self.change_source)
+        self.update_controls()
 
     def close(self, *_):
         self.closed = True
@@ -122,7 +157,13 @@ class Picker:
 
     @property
     def captured(self):
-        return self.source.get_active_id() == "capture"
+        return self.capture_source.get_active()
+
+    def update_search_placeholder(self):
+        self.search.set_placeholder_text(
+            "Search captured tabs by tool or folder" if self.captured
+            else "Search conversations by tool, folder, date, or text"
+        )
 
     def submit_job(self, work, completed, message):
         self.busy = True
@@ -146,22 +187,45 @@ class Picker:
     def update_controls(self):
         if self.closed:
             return
-        self.source.set_sensitive(not self.busy)
+        self.sources.set_sensitive(not self.busy)
         self.reload.set_sensitive(not self.busy)
         self.restore.set_sensitive(not self.busy and bool(self.selected))
         self.retry.set_sensitive(not self.busy)
         self.retry.set_visible(self.captured and self.retry_id is not None)
-        self.count.set_text(f"{len(self.selected)} selected")
+        self.select_visible.set_visible(self.captured)
+        self.select_visible.set_sensitive(not self.busy and bool(self.visible_ids - self.selected))
+        self.clear.set_sensitive(not self.busy and bool(self.selected))
+        selected = len(self.selected)
+        hidden = selected - len(self.selected & self.visible_ids)
+        shown = len(self.visible_ids)
+        count = f"{shown} shown" if shown == self.total_rows else f"{shown} of {self.total_rows} shown"
+        self.count.set_text(f"{count} · {selected} selected" + (f" ({hidden} hidden)" if hidden else ""))
+        self.spinner.set_visible(self.busy)
+        if self.busy:
+            self.spinner.start()
+        else:
+            self.spinner.stop()
+        if self.search.get_text().strip() and self.total_rows:
+            empty = "No matches. Change or clear the search to see more."
+        elif self.captured:
+            empty = "No terminal tabs are available to recover."
+        else:
+            empty = "No saved conversations found."
+        self.empty.set_text("" if self.busy else empty)
+        self.results.set_visible_child_name("rows" if shown else "empty")
 
-    def change_source(self, *_):
-        if self.closed:
+    def change_source(self, button):
+        if self.closed or not button.get_active():
             return
         self.selected.clear()
         self.search.set_text("")
+        self.update_search_placeholder()
         self.refresh()
 
     def refresh(self):
         self.selected.clear()
+        self.visible_ids.clear()
+        self.total_rows = 0
         self.model.clear()
         if self.captured:
             self.workspace = None
@@ -172,16 +236,12 @@ class Picker:
 
     def set_workspace(self, workspace):
         self.workspace = workspace
-        self.status.set_text(
-            "Select the tabs to recover." if workspace.items else "There are no captured tabs to recover."
-        )
+        self.status.set_text("Choose tabs to recover from the last captured workspace." if workspace.items else "")
         self.render_rows()
 
     def set_history(self, history):
         self.history = history
-        self.status.set_text(
-            "Select the conversations to reopen." if history else "No saved conversations were found."
-        )
+        self.status.set_text("Choose conversations to resume in a terminal." if history else "")
         self.render_rows()
 
     def render_rows(self):
@@ -193,15 +253,18 @@ class Picker:
                     item.item_id, item.agent_tool or "Shell", item.bound_session_id,
                     item.directory, item.resume_summary, "", self.workspace.captured_at, "", "capture",
                     title=item.resume_summary or item.bound_session_id
-                    or (item.replay_display.value if item.replay_display else "Open directory"),
+                    or (item.replay_display.value if item.replay_display else "")
+                    or ("Choose a conversation" if item.agent_tool and not item.directory_warning else "Open folder"),
                 )
                 for item in self.workspace.items
             ) if self.workspace else ()
         else:
             rows = self.history
+        self.total_rows = len(rows)
         query = self.search.get_text().strip()
         if query:
             rows = apply_query(rows, parse_query(query, known_tools={r.tool.casefold() for r in rows}))
+        self.visible_ids = {row.item_id for row in rows}
         self.model.clear()
         for row in rows:
             tool = {"pi": "Pi", "codex": "Codex", "opencode": "OpenCode", "hermes": "Hermes"}.get(row.tool, row.tool)
@@ -210,6 +273,20 @@ class Picker:
                 row.cwd, relative_time(row.last_activity), row.item_id,
             ))
         self.update_controls()
+
+    def select_shown(self, *_):
+        if not self.busy:
+            self.selected.update(self.visible_ids)
+            for row in self.model:
+                row[0] = True
+            self.update_controls()
+
+    def clear_selection(self, *_):
+        if not self.busy:
+            self.selected.clear()
+            for row in self.model:
+                row[0] = False
+            self.update_controls()
 
     def toggle_row(self, _, path):
         if self.busy:
@@ -277,7 +354,15 @@ class Picker:
                 (("Check existing windows before retrying these tabs.", ""),), "Continue to review",
             ):
                 return
-            choices = self.choose_actions(rows, options)
+            actionable = [
+                item for item in rows
+                if item.level.value != "unavailable" and not item.directory_warning and (
+                    options.get(item.item_id)
+                    or (item.bound_session_id and not item.retry_resume_key)
+                    or (item.replay_eligible and item.replay_display and not item.agent_tool)
+                )
+            ]
+            choices = self.choose_actions(actionable, options) if actionable else {}
             if choices is None:
                 return
             try:
@@ -296,8 +381,13 @@ class Picker:
         dialog, content = self.dialog("Choose what each tab opens", "Review…")
         controls = []
         for item in items:
-            content.pack_start(self.gtk.Label(label=item.directory, xalign=0, wrap=True, selectable=True), False, False, 0)
+            row = self.gtk.Box(orientation=self.gtk.Orientation.VERTICAL, spacing=6)
+            content.pack_start(row, False, False, 0)
+            directory = self.gtk.Label(label=item.directory, xalign=0, wrap=True, selectable=True)
+            directory.get_style_context().add_class("dim-label")
+            row.pack_start(directory, False, False, 0)
             choices = self.gtk.ComboBoxText()
+            choices.get_accessible().set_name(f"Restore action for {item.directory}")
             choices.append_text("Open directory only")
             values = [False]
             for option in available.get(item.item_id, ()):
@@ -307,11 +397,11 @@ class Picker:
                 if item.bound_session_id and not item.retry_resume_key:
                     choices.append_text(f"Resume {item.agent_tool} {item.bound_session_id}")
                     values.append(True)
-                elif item.replay_eligible and item.replay_display:
+                elif item.replay_eligible and item.replay_display and not item.agent_tool:
                     choices.append_text(f"Restart {item.replay_display.value}")
                     values.append(True)
             choices.set_active(1 if item.retry_resume_key and len(values) == 2 else 0)
-            content.pack_start(choices, False, False, 0)
+            row.pack_start(choices, False, False, 0)
             controls.append((item.item_id, choices, values))
         dialog.show_all()
         approved = dialog.run() == self.gtk.ResponseType.OK
@@ -336,11 +426,16 @@ class Picker:
 
     def show_text(self, title, entries, action=None):
         dialog, content = self.dialog(title, action)
-        for text, directory in entries:
-            content.pack_start(self.gtk.Label(
-                label="\n".join(part for part in (text, directory) if part), xalign=0,
-                wrap=True, selectable=True,
-            ), False, False, 0)
+        for index, (text, detail) in enumerate(entries):
+            if index:
+                content.pack_start(self.gtk.Separator(orientation=self.gtk.Orientation.HORIZONTAL), False, False, 0)
+            row = self.gtk.Box(orientation=self.gtk.Orientation.VERTICAL, spacing=4)
+            content.pack_start(row, False, False, 0)
+            row.pack_start(self.gtk.Label(label=text, xalign=0, wrap=True, selectable=True), False, False, 0)
+            if detail:
+                label = self.gtk.Label(label=detail, xalign=0, wrap=True, selectable=True)
+                label.get_style_context().add_class("dim-label")
+                row.pack_start(label, False, False, 0)
         dialog.show_all()
         approved = dialog.run() == self.gtk.ResponseType.OK
         dialog.destroy()

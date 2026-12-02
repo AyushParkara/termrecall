@@ -19,6 +19,92 @@ BOOT_ID = "11111111-1111-1111-1111-111111111111"
 OTHER_BOOT_ID = "22222222-2222-2222-2222-222222222222"
 
 
+def test_discover_existing_kitty_bash_reads_only_terminal_working_directories(tmp_path) -> None:
+    from termrecall.processes import discover_terminal_shells
+
+    for pid, name, parent, tty in (
+        (10, "kitty", 1, 0), (11, "bash", 10, 42),
+        (12, "bash", 10, 0), (13, "bash", 11, 42),
+    ):
+        process = tmp_path / str(pid)
+        process.mkdir()
+        fields = ["S", str(parent), str(pid), str(pid), str(tty), str(pid)]
+        fields += ["0"] * 13 + [str(pid * 10)]
+        (process / "stat").write_text(f"{pid} ({name}) {' '.join(fields)}\n")
+        (process / "exe").symlink_to(f"/usr/bin/{name}")
+        (process / "cwd").symlink_to(tmp_path)
+
+    shells = discover_terminal_shells(os.getuid(), BOOT_ID, tmp_path)
+    assert [(s.identity.pid, s.adapter, s.cwd, s.command) for s in shells] == [
+        (11, "kitty", str(tmp_path), None)
+    ]
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    layout = runtime / "kitty-layout-10-100.json"
+    layout.write_text("[[11,110,7,2],[12,999,7,0]]")
+    layout.chmod(0o600)
+    captured, = discover_terminal_shells(os.getuid(), BOOT_ID, tmp_path, runtime_dir=runtime)
+    assert captured.placement is not None
+    assert captured.placement.window_id == "kitty-10-100-7"
+    assert captured.placement.tab_index == 2
+
+    layout.write_text("[[11,999,7,2]]")
+    reused, = discover_terminal_shells(os.getuid(), BOOT_ID, tmp_path, runtime_dir=runtime)
+    assert reused.placement is None
+
+
+def test_discover_konsole_uses_live_window_order(tmp_path, monkeypatch) -> None:
+    from termrecall import processes
+
+    for pid, name, parent, tty in ((20, "konsole", 1, 0), (21, "bash", 20, 5), (22, "bash", 20, 6)):
+        process = tmp_path / str(pid)
+        process.mkdir()
+        fields = ["S", str(parent), str(pid), str(pid), str(tty), str(pid)]
+        fields += ["0"] * 13 + [str(pid * 10)]
+        (process / "stat").write_text(f"{pid} ({name}) {' '.join(fields)}\n")
+        (process / "exe").symlink_to(f"/usr/bin/{name}")
+        (process / "cwd").symlink_to(tmp_path)
+
+    monkeypatch.setattr(processes, "window_sessions", lambda pid, **_: {7: (22, 21)} if pid == 20 else {})
+    first, second = processes.discover_terminal_shells(os.getuid(), BOOT_ID, tmp_path)
+    assert first.adapter == second.adapter == "konsole"
+    assert first.placement is not None and second.placement is not None
+    assert first.placement.window_id == second.placement.window_id
+    assert (first.placement.tab_index, second.placement.tab_index) == (1, 0)
+
+
+@pytest.mark.parametrize("executable,adapter", [
+    ("gnome-terminal-server", "gnome-terminal"), ("xfce4-terminal", "xfce4-terminal"),
+])
+def test_discover_gtk_layout_by_pty_and_start_time(tmp_path, executable, adapter) -> None:
+    from termrecall.processes import discover_terminal_shells
+
+    for pid, name, parent, tty in ((20, executable, 1, 0), (21, "bash", 20, 34816)):
+        process = tmp_path / str(pid)
+        process.mkdir()
+        fields = ["S", str(parent), str(pid), str(pid), str(tty), str(pid)]
+        fields += ["0"] * 13 + [str(pid * 10)]
+        (process / "stat").write_text(f"{pid} ({name}) {' '.join(fields)}\n")
+        (process / "exe").symlink_to(f"/usr/bin/{name}")
+        (process / "cwd").symlink_to(tmp_path)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    layout = runtime / f"{adapter}-layout-20-200.json"
+    layout.write_text("[[34816,7,2]]")
+    layout.chmod(0o600)
+    captured, = discover_terminal_shells(os.getuid(), BOOT_ID, tmp_path, runtime_dir=runtime)
+    assert captured.adapter == adapter
+    assert captured.placement is not None and captured.placement.tab_index == 2
+    opted_out, = discover_terminal_shells(
+        os.getuid(), BOOT_ID, tmp_path, runtime_dir=runtime, layout_enabled=False,
+    )
+    assert opted_out.placement is None
+    layout.write_text("[[34816,7,2],[34816,8,0]]")
+    invalid, = discover_terminal_shells(os.getuid(), BOOT_ID, tmp_path, runtime_dir=runtime)
+    assert invalid.placement is None
+
+
 def write_stat(root: Path, pid: int, comm: str, start: int) -> None:
     directory = root / str(pid)
     directory.mkdir()

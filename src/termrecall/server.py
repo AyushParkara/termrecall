@@ -20,14 +20,13 @@ from pathlib import Path
 from typing import Any
 
 from termrecall.adapters.base import TerminalAdapter
-from termrecall.adapters.registry import SUPPORTED_ADAPTERS
+from termrecall.adapters.registry import SUPPORTED_ADAPTERS, WorkspaceAdapter
 from termrecall.model import (
     MAX_ITEMS, MAX_OUTCOME_MESSAGE_CHARS, Outcome, OutcomeKind, RecoveryRecord,
-    RestorationLevel, TerminationKind,
+    RestorationLevel, ShellRecord, TerminationKind,
 )
 from termrecall.paths import read_boot_id
-from termrecall.processes import ProcessProbe, identity_status, shell_child_matches
-from termrecall.pi_capture import resolve_bound_pi
+from termrecall.processes import ProcessProbe, foreground_descendant_matches, identity_status, shell_child_matches
 from termrecall.protocol import (
     ERROR_MESSAGES,
     FALLBACK_ERROR_BYTES,
@@ -39,6 +38,7 @@ from termrecall.protocol import (
     ErrorResponse,
     EventRequest,
     EventResponse,
+    CodexSessionRequest,
     PiSessionRequest,
     ProtocolError,
     RegisterRequest,
@@ -64,6 +64,7 @@ from termrecall.protocol import (
     encode_response,
 )
 from termrecall.recovery import (
+    bound_agent_argv,
     build_attempt,
     captured_agent_tool,
     derive_attempt_id,
@@ -76,7 +77,7 @@ from termrecall.recovery import (
 )
 from termrecall.resume_selection import resume_catalog
 from termrecall.sessions import clean_preview, normalize_activity
-from termrecall.state import EngineState, apply_event, bind_pi_session, register_shell
+from termrecall.state import EngineState, apply_event, bind_codex_session, bind_pi_session, register_shell
 from termrecall.store import SnapshotStore
 
 _SOCKET_NAME = "service.sock"
@@ -145,6 +146,8 @@ class TermRecallServer:
         current_boot_id: str | None = None,
         home: Path | None = None,
         process_probe: Callable[[object], ProcessProbe] | None = None,
+        discover_shells: Callable[[int, str], tuple[ShellRecord, ...]] | None = None,
+        restore_adapter_factory: Callable[[str], TerminalAdapter] | None = None,
     ) -> None:
         self.socket_path = Path(socket_path)
         self.service_uid = service_uid
@@ -153,6 +156,8 @@ class TermRecallServer:
         self.checkpoints = checkpoints
         self.store = store
         self.adapter = adapter
+        self.restore_adapter_factory = restore_adapter_factory
+        self.discover_shells = discover_shells
         self.current_boot_id = read_boot_id() if current_boot_id is None else current_boot_id
         self.home = Path.home() if home is None else Path(home)
         self.process_probe = process_probe or (
@@ -261,11 +266,46 @@ class TermRecallServer:
         checkpoint_task: asyncio.Task[object] | None = None
         if hasattr(self.checkpoints, "run"):
             checkpoint_task = asyncio.create_task(self.checkpoints.run(stop))
+        discovery_task = None
+        if self.discover_shells is not None:
+            discovery_task = asyncio.create_task(self._watch_existing_shells(stop))
         try:
             await stop.wait()
         finally:
+            if discovery_task is not None:
+                await discovery_task
             if checkpoint_task is not None:
                 await checkpoint_task
+
+    async def _watch_existing_shells(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            await self._refresh_existing_shells()
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=3.0)
+            except TimeoutError:
+                pass
+
+    async def _refresh_existing_shells(self) -> None:
+        assert self.discover_shells is not None
+        observed = await asyncio.to_thread(
+            self.discover_shells, self.service_uid, self.current_boot_id,
+        )
+        async with self._dispatch_lock:
+            state = self.state
+            shells = {shell.shell_id: shell for shell in state.snapshot.shells}
+            by_identity = {shell.identity: shell.shell_id for shell in shells.values()}
+            for shell in observed:
+                key = by_identity.get(shell.identity)
+                if key == shell.shell_id:
+                    shells[key] = shell if shell.placement else replace(shell, placement=shells[key].placement)
+                elif key is not None and shell.placement is not None and shells[key].adapter == shell.adapter:
+                    shells[key] = replace(shells[key], placement=shell.placement)
+                elif key is None and len(shells) < MAX_ITEMS:
+                    shells[shell.shell_id] = shell
+            if tuple(shells.values()) != state.snapshot.shells:
+                generation = state.dirty_generation + 1
+                snapshot = replace(state.snapshot, generation=generation, shells=tuple(shells.values()))
+                await self._accept_state(replace(state, snapshot=snapshot, dirty_generation=generation))
 
     async def close(self) -> None:
         if self._closed or self._closing:
@@ -456,6 +496,13 @@ class TermRecallServer:
                     if not shell_child_matches(peer_pid, request.identity, self.current_boot_id):
                         raise ValueError("unrelated bridge")
                 state = self.state
+                shells = tuple(
+                    shell for shell in state.snapshot.shells
+                    if not (shell.identity == request.identity and shell.adapter == request.adapter
+                            and shell.shell_id.startswith("discovered-"))
+                )
+                if len(shells) != len(state.snapshot.shells):
+                    state = replace(state, snapshot=replace(state.snapshot, shells=shells))
                 if len(state.snapshot.shells) == MAX_ITEMS and not any(
                     shell.shell_id == request.shell_id for shell in state.snapshot.shells
                 ):
@@ -488,6 +535,21 @@ class TermRecallServer:
                 return _error(ErrorCode.UNAUTHORIZED)
             try:
                 updated = bind_pi_session(self.state, request)
+            except ValueError:
+                return _error(ErrorCode.SEQUENCE_REJECTED)
+            if updated is not self.state:
+                await self._accept_state(updated)
+            return EventResponse(request.command_sequence)
+
+        if isinstance(request, CodexSessionRequest):
+            shell = next((shell for shell in self.state.snapshot.shells
+                          if shell.shell_id == request.shell_id), None)
+            if (peer_pid is None or shell is None or not foreground_descendant_matches(
+                peer_pid, shell.identity, self.current_boot_id
+            )):
+                return _error(ErrorCode.UNAUTHORIZED)
+            try:
+                updated = bind_codex_session(self.state, request)
             except ValueError:
                 return _error(ErrorCode.SEQUENCE_REJECTED)
             if updated is not self.state:
@@ -629,7 +691,7 @@ class TermRecallServer:
                 return _error(ErrorCode.WORKSPACE_MISMATCH)
             workspace = workspace_from_record(record, self.home)
             page_items = [item for item in workspace.items if item.item_id in included_ids][request.offset:request.offset + 32]
-            supports_native_argv = getattr(self.adapter, "supports_native_argv", False)
+            supports_native_argv = getattr(self._restore_adapter(record, included_ids), "supports_native_argv", False)
             views = tuple(
                 replace(
                     self._recovery_view(item, self.home, supports_native_argv=supports_native_argv),
@@ -809,13 +871,14 @@ class TermRecallServer:
         )
 
     def _matching_attempt(self, record, selected, approved, resume_choices=()):
-        if self.adapter is None:
+        adapter = self._restore_adapter(record, selected)
+        if adapter is None:
             return None
         expected_id = derive_attempt_id(
             record.workspace_id,
             selected,
             frozenset(approved),
-            self.adapter,
+            adapter,
             resume_choices=resume_choices,
         )
         return next(
@@ -837,11 +900,30 @@ class TermRecallServer:
         }
         return {item_id: attempt_id for item_id, (kind, attempt_id) in latest.items() if kind is OutcomeKind.UNCERTAIN}
 
+    def _restore_adapter(self, record, selected) -> TerminalAdapter | None:
+        if self.restore_adapter_factory is None:
+            return self.adapter
+        chosen = set(selected)
+        sources = {
+            item.item_id: item.shell.adapter for item in record.items if item.item_id in chosen
+        }
+        adapters = {
+            name: self.restore_adapter_factory(name) for name in set(sources.values())
+            if name in SUPPORTED_ADAPTERS
+        }
+        if not adapters:
+            return self.adapter
+        if len(adapters) == 1:
+            return next(iter(adapters.values()))
+        fallback = next(iter(adapters.values()))
+        return WorkspaceAdapter({key: adapters.get(name, fallback) for key, name in sources.items()})
+
     async def _run_attempt(self, record, selected, approved, *, source_attempt_id=None, resume_choices=()) -> object:
-        if self.adapter is None:
+        adapter = self._restore_adapter(record, selected)
+        if adapter is None:
             return _error(ErrorCode.ADAPTER_UNAVAILABLE)
         try:
-            available = await asyncio.to_thread(self.adapter.detect)
+            available = await asyncio.to_thread(adapter.detect)
         except Exception:
             return _error(ErrorCode.ADAPTER_UNAVAILABLE)
         if not available:
@@ -852,13 +934,13 @@ class TermRecallServer:
                 record,
                 selected,
                 approved,
-                self.adapter,
+                adapter,
                 source_attempt_id=source_attempt_id,
                 home=self.home,
                 resume_choices=resume_choices,
             )
             await asyncio.to_thread(self.store.begin_attempt, attempt)
-            raw_outcomes = tuple(await asyncio.to_thread(self.adapter.execute, actions, attempt.attempt_id))
+            raw_outcomes = tuple(await asyncio.to_thread(adapter.execute, actions, attempt.attempt_id))
             expected = set(selected)
             outcome_ids = [outcome.item_id for outcome in raw_outcomes]
             if len(outcome_ids) != len(set(outcome_ids)) or set(outcome_ids) != expected:
@@ -919,8 +1001,10 @@ class TermRecallServer:
         display = reviewed_replay_display(command) if item.replay_eligible else None
         agent_tool = captured_agent_tool(command)
         native = ()
-        if supports_native_argv and agent_tool == "pi" and item.shell.adapter == "gnome-terminal" and not item.directory_warning:
-            native = resolve_bound_pi(item.shell.pi_binding, home or Path.home())
+        if (supports_native_argv and item.shell.adapter in {"gnome-terminal", "kitty"}
+                and not item.directory_warning):
+            native = bound_agent_argv(item.shell, agent_tool, home or Path.home())
+        binding = item.shell.pi_binding or item.shell.codex_binding
         return RecoveryItemView(
             item.item_id,
             item.shell.shell_id,
@@ -933,7 +1017,7 @@ class TermRecallServer:
             "",
             "",
             int(bool(native)),
-            item.shell.pi_binding.session_id if native else "",
+            binding.session_id if native and binding is not None else "",
             agent_tool,
         )
 

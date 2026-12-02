@@ -60,6 +60,28 @@ def test_repeated_sourcing_installs_one_hook_and_bridge(bash_hook: Path, hook_en
     assert int(fields["fd"]) >= 0
 
 
+def test_interrupt_does_not_stop_capture_bridge(bash_hook: Path, hook_env) -> None:
+    env, capture = hook_env
+    result = run_bash(
+        f"source {bash_hook}; sleep 0.1; kill -INT \"$TERMRECALL_BRIDGE_PID\"; "
+        "sleep 0.1; __termrecall_queue after-interrupt; sleep 0.1; termrecall_uninstall",
+        env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "after-interrupt" in capture.read_text().splitlines()
+
+
+def test_closed_bridge_fd_does_not_print_or_hide_shell_errors(bash_hook: Path, hook_env) -> None:
+    env, _ = hook_env
+    result = run_bash(
+        f"source {bash_hook}; TERMRECALL_BRIDGE_FD=1234; "
+        "__termrecall_queue discarded; printf 'ordinary stderr\\n' >&2; termrecall_uninstall",
+        env,
+    )
+    assert "Bad file descriptor" not in result.stderr
+    assert "ordinary stderr" in result.stderr
+
+
 @pytest.mark.parametrize(
     "env_var,adapter",
     [

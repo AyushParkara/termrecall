@@ -144,6 +144,8 @@ def _render_integration_plan(request: IntegrationSetupRequest, stdout: TextIO) -
     print("TermRecall integration setup (dry run)", file=stdout)
     for name in ("bash", "autostart", "chooser"):
         print(f"{name}: {getattr(request, name).value}", file=stdout)
+    if request.layout is not DesiredState.PRESERVE:
+        print(f"layout: {request.layout.value}", file=stdout)
 
 
 # ---------------------------------------------------------------------------
@@ -447,6 +449,7 @@ def installer_bootstrap(argv: Sequence[str] | None = None) -> int:
             probe_request=None,
             probe_plan=None,
             probe_plan_digest=None,
+            layout=DesiredState(request_obj.get("layout", "preserve")),
         )
     except Exception:
         return _exit_code(LifecycleExit.USAGE)

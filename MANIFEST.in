@@ -1,4 +1,5 @@
 include native/termrecall-nonblock.c
+include native/termrecall-vte-layout.c
 include installer_probe.py
 include install.sh
 include cleanup_private_tree.py

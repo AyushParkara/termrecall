@@ -30,4 +30,4 @@ testpaths = ["tests"]
 markers = ["desktop: requires a real supported graphical desktop"]
 
 [tool.setuptools.package-data]
-termrecall = ["data/bash/*.bash", "data/pi/*.js", "data/xdg/*.desktop", "libexec/termrecall-nonblock"]
+termrecall = ["data/bash/*.bash", "data/codex/*.py", "data/kitty/*.py", "data/pi/*.js", "data/xdg/*.desktop", "libexec/termrecall-nonblock"]

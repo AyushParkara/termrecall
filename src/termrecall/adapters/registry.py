@@ -11,9 +11,10 @@ protocol, recovery, bridge, doctor, cli) imports ``SUPPORTED_ADAPTERS`` and
 from __future__ import annotations
 
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 
-from termrecall.adapters.base import TerminalAdapter
+from termrecall.adapters.base import AdapterCapabilities, LaunchAction, LaunchItem, TerminalAdapter
+from termrecall.model import Outcome
 from termrecall.adapters.ghostty import GhosttyAdapter
 from termrecall.adapters.gnome import GnomeTerminalAdapter
 from termrecall.adapters.kitty import KittyAdapter
@@ -75,3 +76,31 @@ def get_adapter_for_shell(
     a recovery adapter from a persisted shell record read naturally.
     """
     return create_adapter(adapter_name, which)
+
+
+class WorkspaceAdapter:
+    """Route each selected workspace item to its recorded terminal."""
+
+    name = "workspace"
+    supports_native_argv = True
+
+    def __init__(self, adapters_by_item: Mapping[str, TerminalAdapter]) -> None:
+        self._adapters_by_item = dict(adapters_by_item)
+
+    def detect(self) -> bool:
+        return any(adapter.detect() for adapter in self._adapters_by_item.values())
+
+    def capabilities(self) -> AdapterCapabilities:
+        return AdapterCapabilities(False, True, False, False, False, True, False)
+
+    def plan(self, items: Sequence[LaunchItem]) -> Sequence[LaunchAction]:
+        groups: dict[TerminalAdapter, list[LaunchItem]] = {}
+        for item in items:
+            groups.setdefault(self._adapters_by_item[item.item_id], []).append(item)
+        return tuple(action for adapter, group in groups.items() for action in adapter.plan(group))
+
+    def execute(self, actions: Sequence[LaunchAction], attempt_id: str) -> Sequence[Outcome]:
+        groups: dict[TerminalAdapter, list[LaunchAction]] = {}
+        for action in actions:
+            groups.setdefault(self._adapters_by_item[action.item_ids[0]], []).append(action)
+        return tuple(outcome for adapter, group in groups.items() for outcome in adapter.execute(group, attempt_id))

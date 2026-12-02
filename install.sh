@@ -18,8 +18,8 @@
 # cleanup so captured child/signal status is never overwritten.
 set -u
 
-USAGE='usage: install.sh [--bash STATE] [--autostart STATE] [--chooser STATE]
-       install.sh MODE [--bash STATE] [--autostart STATE] [--chooser STATE] [--dry-run]
+USAGE='usage: install.sh [--bash STATE] [--autostart STATE] [--chooser STATE] [--layout STATE]
+       install.sh MODE [--bash STATE] [--autostart STATE] [--chooser STATE] [--layout STATE] [--dry-run]
   MODE  := --full | --no-autostart | --commands-only | --upgrade
   STATE := enable | disable | preserve'
 
@@ -35,6 +35,7 @@ MODE=""
 BASH_STATE=""
 AUTOSTART_STATE=""
 CHOOSER_STATE=""
+LAYOUT_STATE=""
 DRY_RUN=no
 INTERACTIVE=0
 SOURCE_ROOT=""
@@ -85,6 +86,7 @@ parse_args() {
     BASH_SEEN=""
     AUTOSTART_SEEN=""
     CHOOSER_SEEN=""
+    LAYOUT_SEEN=""
     while [ $# -gt 0 ]; do
         arg="$1"
         case "$arg" in
@@ -93,12 +95,13 @@ parse_args() {
                 MODE_SEEN=1
                 MODE="${arg#--}"
                 ;;
-            --bash|--autostart|--chooser)
+            --bash|--autostart|--chooser|--layout)
                 [ $# -lt 2 ] && die_usage
                 case "$arg" in
                     --bash) field=BASH; seen=$BASH_SEEN; BASH_SEEN=1 ;;
                     --autostart) field=AUTOSTART; seen=$AUTOSTART_SEEN; AUTOSTART_SEEN=1 ;;
                     --chooser) field=CHOOSER; seen=$CHOOSER_SEEN; CHOOSER_SEEN=1 ;;
+                    --layout) seen=$LAYOUT_SEEN; LAYOUT_SEEN=1 ;;
                 esac
                 [ -n "$seen" ] && die_usage
                 value="$2"
@@ -107,6 +110,7 @@ parse_args() {
                     --bash) BASH_STATE="$value" ;;
                     --autostart) AUTOSTART_STATE="$value" ;;
                     --chooser) CHOOSER_STATE="$value" ;;
+                    --layout) LAYOUT_STATE="$value" ;;
                 esac
                 shift
                 ;;
@@ -142,7 +146,7 @@ validate_combination() {
             [ -n "$AUTOSTART_STATE" ] && [ "$AUTOSTART_STATE" = enable ] && die_usage
             ;;
         commands-only|upgrade)
-            for v in "$BASH_STATE" "$AUTOSTART_STATE" "$CHOOSER_STATE"; do
+            for v in "$BASH_STATE" "$AUTOSTART_STATE" "$CHOOSER_STATE" "$LAYOUT_STATE"; do
                 [ -n "$v" ] && [ "$v" != preserve ] && die_usage
             done
             ;;
@@ -188,7 +192,7 @@ preflight_source_permissions() {
     [ "${TR_SKIP_SOURCE_PERMCHECK:-0}" = 1 ] && return
     # Same objects the probe verifies: root, probe, required manifest files.
     for object in "" installer_probe.py src pyproject.toml setup.py MANIFEST.in \
-        native/termrecall-nonblock.c src/termrecall/installer_probe.py \
+        native/termrecall-nonblock.c native/termrecall-vte-layout.c src/termrecall/installer_probe.py \
         src/termrecall/installer_contract.py; do
         path="$SOURCE_ROOT${object:+/$object}"
         [ -e "$path" ] || continue
@@ -276,6 +280,14 @@ collect_interactive_answers() {
     AUTOSTART_STATE="$ANSWER"
     ask_state "Chooser state?" preserve || die 2 "refused: end of input"
     CHOOSER_STATE="$ANSWER"
+    if [ -z "$LAYOUT_STATE" ] && [ "$BASH_STATE" != disable ]; then
+        printf '%s\n' "Layout capture records window membership and tab order for supported terminals." \
+            "Working folders and conversations remain available if you skip it." \
+            "Konsole uses its local session bus. Kitty, GNOME Terminal and XFCE Terminal use optional integrations."
+        if ask_state "Record terminal layouts?" preserve; then
+            LAYOUT_STATE="$ANSWER"
+        fi
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -291,7 +303,7 @@ run_probe() {
         --xdg-data-home "$XDG_DATA_ROOT" --xdg-config-home "$XDG_CONFIG_ROOT" \
         --xdg-state-home "$XDG_STATE_ROOT" \
         --mode "$MODE" --bash "$BASH_STATE" --autostart "$AUTOSTART_STATE" \
-        --chooser "$CHOOSER_STATE" --dry-run "$DRY_RUN") \
+        --chooser "$CHOOSER_STATE" --layout "$LAYOUT_STATE" --dry-run "$DRY_RUN") \
         || die 4 "refused: source probe failed"
     # 2. validate-plan --emit json: replace the variable with canonical validated JSON
     PROBE_PLAN=$(printf '%s\n' "$PROBE_PLAN" | \
@@ -300,7 +312,7 @@ run_probe() {
         --xdg-data-home "$XDG_DATA_ROOT" --xdg-config-home "$XDG_CONFIG_ROOT" \
         --xdg-state-home "$XDG_STATE_ROOT" \
         --mode "$MODE" --bash "$BASH_STATE" --autostart "$AUTOSTART_STATE" \
-        --chooser "$CHOOSER_STATE" --dry-run "$DRY_RUN" --emit json) \
+        --chooser "$CHOOSER_STATE" --layout "$LAYOUT_STATE" --dry-run "$DRY_RUN" --emit json) \
         || die 4 "refused: plan validation failed"
     # 3. extract plan_digest from the canonical JSON (pipe, no regular file)
     PROBE_PLAN_DIGEST=$(printf '%s\n' "$PROBE_PLAN" | \
@@ -316,7 +328,7 @@ print_plan() {
         --xdg-data-home "$XDG_DATA_ROOT" --xdg-config-home "$XDG_CONFIG_ROOT" \
         --xdg-state-home "$XDG_STATE_ROOT" \
         --mode "$MODE" --bash "$BASH_STATE" --autostart "$AUTOSTART_STATE" \
-        --chooser "$CHOOSER_STATE" --dry-run "$DRY_RUN" --emit rendered
+        --chooser "$CHOOSER_STATE" --layout "$LAYOUT_STATE" --dry-run "$DRY_RUN" --emit rendered
 }
 
 # ---------------------------------------------------------------------------
@@ -416,7 +428,7 @@ run_probe_launcher() {
         --xdg-data-home "$XDG_DATA_ROOT" --xdg-config-home "$XDG_CONFIG_ROOT" \
         --xdg-state-home "$XDG_STATE_ROOT" \
         --mode "$MODE" --bash "$BASH_STATE" --autostart "$AUTOSTART_STATE" \
-        --chooser "$CHOOSER_STATE" --dry-run no &
+        --chooser "$CHOOSER_STATE" --layout "$LAYOUT_STATE" --dry-run no &
     DELEGATE_PID=$!
     wait "$DELEGATE_PID" 2>/dev/null
     RECORDED_CHILD_STATUS=$?
@@ -521,6 +533,7 @@ main() {
         esac
     fi
 
+    LAYOUT_STATE="${LAYOUT_STATE:-preserve}"
     run_probe
 
     if [ "$DRY_RUN" = yes ]; then

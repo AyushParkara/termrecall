@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import stat
 from pathlib import Path
@@ -419,6 +420,23 @@ def test_picker_keeps_matches_after_an_invalid_selection(tmp_path: Path) -> None
     assert "Filter · pagination" in stdout.getvalue()
 
 
+def test_captured_picker_uses_tab_labels_and_works_without_color(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from termrecall.backends import RestoreCandidate
+    from termrecall.smart_restore import select_candidates
+
+    row = RestoreCandidate("tab-one", "", "", str(tmp_path), "", "", "", "", "capture")
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("TERM", "xterm")
+    stdin, stdout, stderr = TTYInput("1\n"), TTYInput(), io.StringIO()
+    assert select_candidates([row], stdin, stdout, stderr) == [row]
+    output = stdout.getvalue()
+    assert "Tabs 1–1 of 1" in output
+    assert "Enter tab numbers" in output
+    assert "\x1b" not in output
+
+
 def test_history_confirmation_preserves_long_directory_and_full_session_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -439,6 +457,76 @@ def test_history_confirmation_preserves_long_directory_and_full_session_id(
     preview = stdout.getvalue().split("Open 1 tab?", 1)[1]
     assert session_id in preview
     assert str(directory) in preview
+
+
+def test_history_pagination_selects_full_ids_and_profile_specific_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two pages retain exact IDs and store identity through approval and launch."""
+    from termrecall import smart_restore
+    from termrecall.adapters import resume as resume_adapters
+    from termrecall.backends import candidates_from_timestamp
+    from termrecall.model import Outcome
+
+    cwd = tmp_path / "project with spaces"
+    cwd.mkdir()
+    default = tmp_path / ".pi/agent/sessions"
+    configured = tmp_path / "profile with spaces"
+    prefix = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    selected_id = prefix + "01"
+    paths = {}
+    for index in range(18):
+        session_id = prefix + f"{index + 1:02d}"
+        directory = default / f"2026-08-20T{index // 24:02d}-{index:02d}-00-000Z_{session_id}.jsonl"
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        records = [
+            {"type": "session", "id": session_id, "cwd": str(cwd),
+             "timestamp": f"2026-08-20T{index:02d}:00:00Z"},
+            {"type": "message", "timestamp": f"2026-08-20T{index:02d}:00:00Z",
+             "message": {"role": "user", "timestamp": f"2026-08-20T{index:02d}:00:00Z",
+                         "content": f"prompt {index}"}},
+        ]
+        directory.write_text("".join(json.dumps(record) + "\n" for record in records))
+        paths[session_id] = directory
+    duplicate = configured / f"2026-08-20T20-00-00-000Z_{selected_id}.jsonl"
+    duplicate.parent.mkdir(parents=True)
+    duplicate.write_text(json.dumps({
+        "type": "session", "id": selected_id, "cwd": str(cwd), "timestamp": "2026-08-20T20:00:00Z",
+    }) + "\n" + json.dumps({
+        "type": "message", "timestamp": "2026-08-20T20:00:00Z",
+        "message": {"role": "user", "timestamp": "2026-08-20T20:00:00Z", "content": "configured profile"},
+    }) + "\n")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("PI_CODING_AGENT_SESSION_DIR", str(configured))
+    match = resume_adapters.ResumeMatch("pi", resume_adapters._CONTRACTS[0], "probe")
+    monkeypatch.setattr(
+        resume_adapters, "find_resume_adapter", lambda tool: match if tool == "pi" else None,
+    )
+    candidates = candidates_from_timestamp(tmp_path)
+    assert len(candidates) == 19
+    assert candidates[0].store == str(configured)
+    assert candidates[0].session_id == selected_id
+    assert candidates[-1].session_id == selected_id and candidates[-1].store == "default"
+
+    class Terminal:
+        items = ()
+
+        def plan(self, items):
+            self.items = tuple(items)
+            return self.items
+
+        def execute(self, actions, attempt_id):
+            return tuple(Outcome(item.item_id, OutcomeKind.SUCCESS, "synthetic tab") for item in actions)
+
+    terminal = Terminal()
+    monkeypatch.setattr(smart_restore, "detect_adapter", lambda: "gnome-terminal")
+    monkeypatch.setattr(smart_restore, "create_adapter", lambda _: terminal)
+    stdin, stdout, stderr = streams("n\n1,19\nyes\n")
+    assert smart_restore.run_smart_restore(stdin, stdout, stderr) == 0
+    assert "Sessions 16–19 of 19  ·  Page 2/2" in stdout.getvalue()
+    assert [item.item_id for item in terminal.items] == [candidates[0].item_id, candidates[-1].item_id]
+    assert [item.native_argv[-1] for item in terminal.items] == [str(duplicate), str(paths[selected_id])]
+    assert all(len(item.native_argv) == 5 for item in terminal.items)
 
 
 @pytest.mark.parametrize("answer", ["", "\n", "no\n", "maybe\n"])
@@ -518,9 +606,14 @@ def test_bare_restore_offers_captured_workspace_first(
     monkeypatch.setattr(cli, "_capture_socket_available", lambda: True, raising=False)
     monkeypatch.setattr(cli, "_service_client", lambda: client)
     monkeypatch.setattr(smart_restore, "candidates_from_timestamp", lambda home: [])
-    stdin, stdout, stderr = streams("1\n1\ny\n")
+    stdin, stdout, stderr = streams("wrong\n1\n1\ny\n")
     assert cli.run(["restore"], stdin, stdout, stderr) == cli.EXIT_OK
-    assert "Captured workspace" in stdout.getvalue()
+    output = stdout.getvalue()
+    assert "Captured workspace" in output
+    assert "Reopen tabs from your last capture" in output
+    assert "Resume conversations from your local agent history" in output
+    assert "termrecall restore --backend timestamp" in output
+    assert "Enter 1, 2, or q" in stderr.getvalue()
     assert client.requests == [
         RestoreListRequest(), RestoreExecuteRequest("workspace-one", ("item-one",), ())
     ]

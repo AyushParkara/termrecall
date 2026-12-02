@@ -1,18 +1,34 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from termrecall.model import Outcome, RestorationLevel
+from termrecall.model import Outcome, RestorationLevel, TerminalPlacement
 
-# Centralized launch wrapper.  ``exec "$@"`` runs the approved command tokens
-# directly as an argv (bash never re-parses them as shell syntax), which
-# eliminates the double-shell-evaluation bypass that a login-shell wrapper
-# enabled.  After the command exits its status is captured and an interactive
-# shell is dropped into.
-_COMMAND_WRAPPER = 'exec "$@"; status=$?; exec bash -i'
+# The subshell replaces itself with the external command and passes the approved
+# tokens as argv. The wrapper survives and opens interactive Bash in the original
+# directory when the command ends. Handling SIGINT keeps the wrapper alive when
+# Ctrl-C stops the child. SIGHUP and SIGTERM still end the wrapper with the tab.
+_COMMAND_WRAPPER = (
+    'trap : INT; (exec -- "$@"); status=$?; '
+    '[ "$status" -eq 0 ] || printf \'termrecall: command exited with status %s\\n\' "$status" >&2; '
+    'exec bash -i'
+)
+
+_CAPTURE_STARTUP = Path(__file__).resolve().parents[1] / "data" / "bash" / "resume.bash"
+
+
+def _native_agent(argv: tuple[str, ...]) -> str:
+    """Identify the agent in the native resume forms TermRecall constructs."""
+    if argv[0] in {"pi", "codex", "opencode", "hermes"}:
+        return argv[0]
+    if len(argv) >= 3 and argv[0] == "env":
+        store_var = {"codex": "CODEX_HOME", "opencode": "XDG_DATA_HOME", "hermes": "HERMES_HOME"}.get(argv[2])
+        if store_var and argv[1].startswith(store_var + "="):
+            return argv[2]
+    return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +48,18 @@ class LaunchItem:
     cwd: Path
     approved_command: str | None
     native_argv: tuple[str, ...] | None = None
+    placement: TerminalPlacement | None = None
+
+
+def group_tabs(items: Sequence[LaunchItem], positions: Iterable[int]) -> tuple[tuple[int, ...], ...]:
+    """Group launchable tabs by saved window, with one group for legacy records."""
+    windows: dict[str | None, list[tuple[int, int]]] = {}
+    for position in positions:
+        placement = items[position].placement
+        window_id = placement.window_id if placement else None
+        tab_index = placement.tab_index if placement else position
+        windows.setdefault(window_id, []).append((tab_index, position))
+    return tuple(tuple(position for _, position in sorted(tabs)) for tabs in windows.values())
 
 
 @dataclass(frozen=True, slots=True)

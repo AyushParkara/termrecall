@@ -23,7 +23,8 @@ async def raw_exchange(path: Path, payload: bytes) -> dict[str, object]:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.settimeout(2)
             connection.connect(str(path))
-            connection.sendall(payload)
+            if payload:
+                connection.sendall(payload)
             return json.loads(connection.makefile("rb").readline())
 
     return await asyncio.to_thread(exchange)
@@ -60,10 +61,9 @@ async def test_wrong_uid_is_rejected_before_dispatch(
         "termrecall.server.get_peer_credentials",
         lambda _: PeerCredentials(os.getpid(), os.getuid() + 1, os.getgid()),
     )
-    response = await raw_exchange(
-        system_harness.socket_path,
-        b'{"schema_version":1,"operation":"status"}\n',
-    )
+    # Peer rejection happens before any request bytes are read. Send nothing
+    # to avoid racing the server's response and immediate socket close.
+    response = await raw_exchange(system_harness.socket_path, b"")
     assert response["error"]["code"] == ErrorCode.PEER_REJECTED.value
 
 

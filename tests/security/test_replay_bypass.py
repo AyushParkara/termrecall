@@ -47,13 +47,13 @@ def test_malicious_command_not_replayable(command: str) -> None:
 
 
 def test_replayable_command_tokens_run_directly_under_exec_dollar_at() -> None:
-    """shlex.split of a REPLAYABLE command yields argv tokens that ``exec "$@"``
+    """shlex.split of a REPLAYABLE command yields argv tokens that ``"$@"``
     runs directly; the centralized wrapper never re-evaluates the command
     through a login shell (which would allow command substitution or
     metacharacter re-evaluation)."""
     # The centralized wrapper must exec the positional argv directly and must
     # not route the command back through a login shell.
-    assert _COMMAND_WRAPPER == 'exec "$@"; status=$?; exec bash -i'
+    assert '"$@"' in _COMMAND_WRAPPER
     assert "bash -lc" not in _COMMAND_WRAPPER
     assert "$command" not in _COMMAND_WRAPPER
 
@@ -63,7 +63,7 @@ def test_replayable_command_tokens_run_directly_under_exec_dollar_at() -> None:
 
     tokens = shlex.split(command)
     # Under ``bash -c _COMMAND_WRAPPER bash *tokens``: $0=bash, "$@"=tokens,
-    # so ``exec "$@"`` runs tokens[0] as a program with the remaining tokens as
+    # so ``"$@"`` runs tokens[0] as a program with the remaining tokens as
     # literal argv elements (bash never re-parses them as shell syntax).
     assert tokens == ["printf", "%s", "hello", "world"]
 

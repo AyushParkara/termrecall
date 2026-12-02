@@ -262,7 +262,7 @@ def semantic_state_fingerprint(
 
 
 def _canonical_request(request: SetupRequest, paths: LifecyclePaths) -> dict[str, object]:
-    return {
+    result: dict[str, object] = {
         "request_schema": 1,
         "source_root": str(request.source_root),
         "home": str(paths.home),
@@ -275,6 +275,9 @@ def _canonical_request(request: SetupRequest, paths: LifecyclePaths) -> dict[str
         "chooser": request.chooser.value,
         "dry_run": request.dry_run,
     }
+    if request.layout is not DesiredState.PRESERVE:
+        result["layout"] = request.layout.value
+    return result
 
 
 def _run_source_probe(request: SetupRequest, paths: LifecyclePaths) -> dict:
@@ -287,6 +290,7 @@ def _run_source_probe(request: SetupRequest, paths: LifecyclePaths) -> dict:
         "--xdg-state-home", str(paths.xdg_state_home),
         "--mode", request.mode.value, "--bash", request.bash.value,
         "--autostart", request.autostart.value, "--chooser", request.chooser.value,
+        "--layout", request.layout.value,
         "--dry-run", "yes" if request.dry_run else "no",
     ]
     env = {
@@ -537,6 +541,10 @@ def _build_install_manifest(
         chooser=integration_plan.chooser_ownership,
         rollback_images=rollback_images,
         bash_backup=integration_plan.bash_backup,
+        layout_enabled=(
+            (prior.layout_enabled if prior else False)
+            if request.layout is DesiredState.PRESERVE else request.layout is DesiredState.ENABLE
+        ),
     )
 
 
@@ -764,7 +772,9 @@ def _cleanup_superseded_generations(
 def _read_prior_manifest(paths: LifecyclePaths, uid: int) -> InstallManifest:
     if not paths.manifest.exists():
         raise LifecycleError(LifecycleExit.REFUSED, "no installed manifest")
-    raw = paths.manifest.read_bytes()
+    raw = capture_before(paths.manifest, uid).content
+    if raw is None:
+        raise LifecycleError(LifecycleExit.REFUSED, "no installed manifest")
     return manifest_from_bytes(raw, paths, uid)
 
 
@@ -801,9 +811,13 @@ def execute_integration_setup(
         return LifecycleExit.REFUSED
     try:
         with acquire_lifecycle_lock(lock_fd):
+            try:
+                if _read_prior_manifest(paths, uid) != prior:
+                    return LifecycleExit.REFUSED
+            except (LifecycleError, UnsafeLifecyclePath, OSError, ValueError):
+                return LifecycleExit.REFUSED
             mutations = (*integration_plan.bash, *integration_plan.autostart, *integration_plan.chooser)
-            # preserve-only is idempotent: no mutation and no manifest rewrite
-            if not mutations:
+            if not mutations and request.layout is DesiredState.PRESERVE:
                 return LifecycleExit.OK
             applied: list = []
             committed = False
@@ -873,6 +887,10 @@ def _rewrite_integration_manifest(
         chooser=chooser,
         rollback_images=prior.rollback_images,
         bash_backup=bash_backup,
+        layout_enabled=(
+            prior.layout_enabled if request.layout is DesiredState.PRESERVE
+            else request.layout is DesiredState.ENABLE
+        ),
     )
 
 
@@ -976,6 +994,7 @@ def _rewrite_manifest_partial(
         chooser=chooser,
         rollback_images=prior.rollback_images,
         bash_backup=(None if request.remove_bash else prior.bash_backup),
+        layout_enabled=prior.layout_enabled,
     )
     atomic_write(paths.manifest, manifest_to_bytes(new_manifest), 0o600, uid)
 

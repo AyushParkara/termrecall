@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import hashlib
+import grp
 import json
 import os
+import pwd
 import shutil
 import socket
 import stat
@@ -49,6 +51,31 @@ from termrecall.lifecycle_fs import (
 
 MARKER_NAME = ".termrecall-generation.json"
 UID = os.getuid()
+
+
+def test_atomic_write_accepts_verified_private_group_parent(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from termrecall.installer_probe import _check_destination_parents
+
+    gid = tmp_path.stat().st_gid
+    account = SimpleNamespace(pw_name="owner", pw_uid=UID, pw_gid=gid)
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: account)
+    monkeypatch.setattr(pwd, "getpwall", lambda: [account])
+    group = SimpleNamespace(gr_name="owner", gr_gid=gid, gr_mem=[])
+    monkeypatch.setattr(grp, "getgrall", lambda: [group])
+    tmp_path.chmod(0o775)
+
+    _check_destination_parents((tmp_path / "settings",), UID)
+    atomic_write(tmp_path / "settings", b"fixture", 0o600, UID)
+    assert (tmp_path / "settings").read_bytes() == b"fixture"
+    assert stat.S_IMODE(tmp_path.stat().st_mode) == 0o775
+
+    group.gr_mem.append("another-account")
+    with pytest.raises(ValueError, match=str(tmp_path)):
+        _check_destination_parents((tmp_path / "settings",), UID)
+    with pytest.raises(UnsafeLifecyclePath):
+        atomic_write(tmp_path / "settings", b"overwrite", 0o600, UID)
+    assert (tmp_path / "settings").read_bytes() == b"fixture"
 
 
 def _rmtree(path: Path) -> None:

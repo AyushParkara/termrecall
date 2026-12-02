@@ -14,11 +14,12 @@ from termrecall.adapters.base import (
     AdapterCapabilities,
     LaunchAction,
     LaunchItem,
+    _CAPTURE_STARTUP,
     _COMMAND_WRAPPER,
+    _native_agent,
+    group_tabs,
 )
-from termrecall.installer_contract import MAX_PAYLOAD_BYTES, manifest_from_bytes
-from termrecall.lifecycle_fs import ConcurrentLifecycleChange, UnsafeLifecyclePath, capture_before
-from termrecall.paths import resolve_lifecycle_paths_from_env
+from termrecall.lifecycle_integrations import bash_capture_enabled as _bash_capture_enabled
 from termrecall.model import Outcome, OutcomeKind, RestorationLevel
 
 _UNAVAILABLE_WARNING = "terminal executable unavailable"
@@ -28,37 +29,14 @@ _SERVICE = "GNOME_TERMINAL_SERVICE"
 _SCREEN = "GNOME_TERMINAL_SCREEN"
 # VTE can fall back when its initial chdir fails after preflight. Check the
 # requested directory again before starting a native resume.
-_NATIVE_WRAPPER = 'cd -- "$1" || exit; shift; exec -- "$@"'
+# The agent runs as a child (not ``exec``), so the tab stays open at a shell in
+# that directory after the agent exits; see ``_COMMAND_WRAPPER``.
+_NATIVE_WRAPPER = 'cd -- "$1" || exit; shift; ' + _COMMAND_WRAPPER
 # GNOME Terminal launch must return promptly so restore requests cannot hang forever.
 DEFAULT_LAUNCH_TIMEOUT = 10.0
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 Resolver = Callable[[str], str | None]
-
-
-_CAPTURE_STARTUP = Path(__file__).resolve().parents[1] / "data" / "bash" / "resume.bash"
-
-
-def _bash_capture_enabled() -> bool:
-    """Use the installed Bash opt-in for native tabs opened by a service or CLI."""
-    try:
-        paths = resolve_lifecycle_paths_from_env(os.environ)
-        uid = os.getuid()
-        raw = capture_before(paths.manifest, uid, max_bytes=MAX_PAYLOAD_BYTES).content
-        return bool(raw and manifest_from_bytes(raw, paths, uid).bash_enabled)
-    except (OSError, TypeError, ValueError, RuntimeError, UnsafeLifecyclePath, ConcurrentLifecycleChange):
-        return False
-
-
-def _native_agent(argv: tuple[str, ...]) -> str:
-    """Identify the explicit agent in the native resume forms we construct."""
-    if argv[0] in {"pi", "codex", "opencode", "hermes"}:
-        return argv[0]
-    if len(argv) >= 3 and argv[0] == "env":
-        store_var = {"codex": "CODEX_HOME", "opencode": "XDG_DATA_HOME", "hermes": "HERMES_HOME"}.get(argv[2])
-        if store_var and argv[1].startswith(store_var + "="):
-            return argv[2]
-    return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,32 +82,38 @@ class GnomeTerminalAdapter:
                 for item in items
             )
         actions: dict[int, LaunchAction] = {}
-        tabs: list[tuple[int, LaunchItem, tuple[str, ...]]] = []
+        tabs: dict[int, tuple[str, ...]] = {}
         capture_enabled = any(item.native_argv for item in items) and _bash_capture_enabled()
         for position, item in enumerate(items):
             command, error = self._preflight(item, capture_enabled)
             if error:
                 actions[position] = LaunchAction((item.item_id,), (), RestorationLevel.UNAVAILABLE, (error,))
                 continue
-            tabs.append((position, item, command))
+            tabs[position] = command
 
         supports_tabs, supports_report = (True, True)
         if len(tabs) > 1:
             supports_tabs, supports_report = self._batch_options(executable)
         separate = not (supports_tabs and supports_report)
-        for index, (position, item, command) in enumerate(tabs):
-            targets_window = index > 0 and not separate
-            argv = [executable]
-            if supports_report:
-                argv.append(_PRINT_ENVIRONMENT)
-            argv.extend(("--tab" if targets_window else "--window", "--working-directory", str(item.cwd)))
-            if command:
-                argv.extend(("--", *command))
-            actions[position] = _GnomeLaunchAction(
-                (item.item_id,), tuple(argv),
-                RestorationLevel.RECONSTRUCTED if command else RestorationLevel.PARTIAL,
-                (_SEPARATE_WINDOWS_WARNING,) if separate else (), targets_window,
-            )
+        windows = group_tabs(items, tabs)
+        skipped = tuple(actions.values())
+        for window in windows:
+            for index, position in enumerate(window):
+                item, command = items[position], tabs[position]
+                targets_window = index > 0 and not separate
+                argv = [executable]
+                if supports_report:
+                    argv.append(_PRINT_ENVIRONMENT)
+                argv.extend(("--tab" if targets_window else "--window", "--working-directory", str(item.cwd)))
+                if command:
+                    argv.extend(("--", *command))
+                actions[position] = _GnomeLaunchAction(
+                    (item.item_id,), tuple(argv),
+                    RestorationLevel.RECONSTRUCTED if command else RestorationLevel.PARTIAL,
+                    (_SEPARATE_WINDOWS_WARNING,) if separate else (), targets_window,
+                )
+        if any(item.placement is not None for item in items):
+            return (*skipped, *(actions[position] for window in windows for position in window))
         return tuple(actions[position] for position in range(len(items)))
 
     def _preflight(self, item: LaunchItem, capture_enabled: bool) -> tuple[tuple[str, ...], str | None]:
@@ -177,6 +161,8 @@ class GnomeTerminalAdapter:
         window: dict[str, str] | None = None
         for action in actions:
             targets_window = isinstance(action, _GnomeLaunchAction) and action.targets_window
+            if isinstance(action, _GnomeLaunchAction) and not targets_window:
+                window = None
             if targets_window and window is None:
                 kind, message = OutcomeKind.SKIP, "could not identify the target window"
             else:

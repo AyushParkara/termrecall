@@ -1,3 +1,5 @@
+import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -20,6 +22,43 @@ def adapter_with_executable(
         runner=runner,
         launch_timeout=launch_timeout,
     )
+
+
+def test_restore_preserves_window_membership_and_tab_order(tmp_path: Path) -> None:
+    from termrecall.model import TerminalPlacement
+
+    adapter = KittyAdapter(lambda name: name)
+    folders = [tmp_path / name for name in ("first", "second", "third")]
+    for folder in folders:
+        folder.mkdir()
+    items = [
+        LaunchItem("second", folders[1], None, placement=TerminalPlacement("window-a", 1)),
+        LaunchItem("third", folders[2], None, placement=TerminalPlacement("window-b", 0)),
+        LaunchItem("first", folders[0], None, ("pi", "--session", "/history/pi.jsonl"),
+                   TerminalPlacement("window-a", 0)),
+    ]
+    (action,) = adapter.plan(items)
+    session = session_of(action)
+    first, second = session.split("new_os_window\n")
+    assert session.startswith("new_tab\n")
+    assert first.index(str(folders[0])) < first.index(str(folders[1]))
+    assert "'pi' '--session' '/history/pi.jsonl'" in first
+    assert str(folders[2]) in second
+    assert set(action.item_ids) == {"first", "second", "third"}
+
+
+def test_workspace_routes_tabs_to_their_recorded_terminal(tmp_path: Path) -> None:
+    from termrecall.adapters.gnome import GnomeTerminalAdapter
+    from termrecall.adapters.registry import WorkspaceAdapter
+
+    gnome = GnomeTerminalAdapter(lambda name: name)
+    kitty = KittyAdapter(lambda name: name)
+    adapter = WorkspaceAdapter({"k1": kitty, "g": gnome, "k2": kitty})
+
+    actions = adapter.plan([LaunchItem(item_id, tmp_path, None) for item_id in ("k1", "g", "k2")])
+    assert [(action.argv[0], tuple(action.item_ids)) for action in actions] == [
+        ("kitty", ("k1", "k2")), ("gnome-terminal", ("g",))
+    ]
 
 
 def test_adapter_name_is_kitty() -> None:
@@ -55,7 +94,7 @@ def test_interactive_plan_sends_session_on_stdin_and_detaches(tmp_path: Path) ->
     # --detach: the foreground kitty process would otherwise be killed on timeout.
     # `--session -` reads stdin, so no temp file is left behind.
     assert action.argv == (EXECUTABLE, "--detach", "--session", "-")
-    assert session_of(action) == f"new_tab\ncd {tmp_path}\n"
+    assert session_of(action) == f"new_tab\ncd {tmp_path}\nlaunch\n"
     assert action.level is RestorationLevel.PARTIAL
     assert action.warnings == ()
 
@@ -88,6 +127,36 @@ def test_distinct_commands_grouped_into_single_window(tmp_path: Path) -> None:
     assert session_of(actions[0]).count("new_tab") == 2
     # one kitty invocation = one OS window; no `new_os_window` in the session
     assert "new_os_window" not in session_of(actions[0])
+
+
+def test_directory_only_tab_has_a_window_before_the_next_tab(tmp_path: Path) -> None:
+    first, idle, last = (tmp_path / name for name in ("first", "idle", "last"))
+    for path in (first, idle, last):
+        path.mkdir()
+    (action,) = adapter_with_executable().plan((
+        LaunchItem("first", first, "printf %s first"),
+        LaunchItem("idle", idle, None),
+        LaunchItem("last", last, "printf %s last"),
+    ))
+
+    # Kitty drops an empty tab before starting the next tab. A bare launch
+    # gives the directory-only tab a window with the configured shell.
+    assert f"new_tab\ncd {idle}\nlaunch\nnew_tab\ncd {last}\n" in session_of(action)
+
+
+def test_kitty_session_round_trips_an_empty_command_argument(tmp_path: Path) -> None:
+    (action,) = adapter_with_executable().plan((
+        LaunchItem("native", tmp_path, None, ("printf", "<%s>", "", "xmarker")),
+    ))
+    launch = next(line for line in session_of(action).splitlines() if line.startswith("launch "))
+    argv = shlex.split(launch)[1:]
+    assert all(argv)  # Kitty 0.32 discards empty quoted tokens from session lines.
+    result = subprocess.run(
+        argv, input="exit\n", capture_output=True, text=True, cwd=tmp_path, timeout=5,
+        env={**os.environ, "HOME": str(tmp_path), "HISTFILE": "/dev/null"},
+    )
+    assert result.returncode == 0
+    assert result.stdout.startswith("<><xmarker>")
 
 
 def test_dollar_in_directory_is_escaped_for_kitty_expansion(tmp_path: Path) -> None:

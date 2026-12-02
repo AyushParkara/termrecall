@@ -5,9 +5,12 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import grp
 import hashlib
 import json
 import os
+import pwd
 import signal
 import stat
 import subprocess
@@ -86,8 +89,10 @@ def render_plan(plan: Mapping[str, object]) -> str:
         f"Dry run: {'yes' if request.get('dry_run') else 'no'}",
         "Requested integrations: "
         f"bash={request.get('bash')}, autostart={request.get('autostart')}, chooser={request.get('chooser')}",
-        "Actions:",
     ]
+    if "layout" in request:
+        lines.append(f"Layout capture: {request['layout']}")
+    lines.append("Actions:")
     for action in actions:
         if not isinstance(action, Mapping):
             raise ValueError("invalid action for rendering")
@@ -115,7 +120,7 @@ def _canonical_path(value: object, name: str) -> str:
 
 
 def _validate_request(value: object) -> dict[str, object]:
-    if not isinstance(value, dict) or set(value) != REQUEST_KEYS:
+    if not isinstance(value, dict) or set(value) not in (REQUEST_KEYS, REQUEST_KEYS | {"layout"}):
         raise ValueError("invalid request keys")
     if value["request_schema"] != REQUEST_SCHEMA:
         raise ValueError("unknown request schema")
@@ -130,6 +135,9 @@ def _validate_request(value: object) -> dict[str, object]:
             raise ValueError(f"invalid {name} state")
     states = (value["bash"], value["autostart"], value["chooser"])
     mode = value["mode"]
+    layout = value.get("layout", "preserve")
+    if layout not in STATES or (mode in {"commands-only", "upgrade"} and layout != "preserve"):
+        raise ValueError("invalid layout state for setup mode")
     valid = (
         mode in {"interactive", "full"}
         or (mode == "no-autostart" and value["autostart"] != "enable")
@@ -313,6 +321,7 @@ def _parser(command: str) -> argparse.ArgumentParser:
     parser.add_argument("--mode", required=True, choices=sorted(MODES), action="append")
     for name in ("bash", "autostart", "chooser"):
         parser.add_argument(f"--{name}", required=True, choices=sorted(STATES), action="append")
+    parser.add_argument("--layout", choices=sorted(STATES), action="append")
     parser.add_argument("--dry-run", required=True, choices=("yes", "no"), action="append")
     if command == "validate-plan":
         parser.add_argument("--emit", required=True, choices=("json", "rendered"), action="append")
@@ -345,6 +354,10 @@ def _parse_request(command: str, argv: Sequence[str]) -> tuple[dict[str, object]
         "chooser": _one(namespace, "chooser"),
         "dry_run": _one(namespace, "dry_run") == "yes",
     }
+    if namespace.layout is not None:
+        layout = _one(namespace, "layout")
+        if layout != "preserve":
+            request["layout"] = layout
     return _validate_request(request), namespace
 
 
@@ -374,7 +387,7 @@ def _safe_source(request: Mapping[str, object]) -> dict[str, object]:
         raise ValueError("source objects have a foreign owner")
     if root_stat.st_mode & 0o022 or script_stat.st_mode & 0o022:
         raise ValueError("source objects are group/other writable")
-    required_files = ("pyproject.toml", "setup.py", "MANIFEST.in", "installer_probe.py", "native/termrecall-nonblock.c", "src/termrecall/installer_probe.py", "src/termrecall/installer_contract.py")
+    required_files = ("pyproject.toml", "setup.py", "MANIFEST.in", "installer_probe.py", "native/termrecall-nonblock.c", "native/termrecall-vte-layout.c", "src/termrecall/installer_probe.py", "src/termrecall/installer_contract.py")
     manifest: dict[str, str] = {}
     for name in required_files:
         path = root / name
@@ -413,11 +426,77 @@ def _safe_ancestors(paths: Sequence[Path], uid: int) -> None:
             if metadata.st_uid not in {uid, 0}:
                 raise ValueError("destination ancestor has foreign owner")
             if metadata.st_mode & 0o002 and not metadata.st_mode & stat.S_ISVTX:
-                raise ValueError("destination ancestor is world writable")
+                raise ValueError(f"destination ancestor is world writable: {str(current)!r}")
+            if metadata.st_mode & stat.S_IWGRP and not metadata.st_mode & stat.S_ISVTX:
+                fd = os.open(current, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    if not has_private_write_access(fd, os.fstat(fd)):
+                        raise ValueError(f"destination ancestor is shared: {str(current)!r}")
+                finally:
+                    os.close(fd)
             checked.add(current)
             if current == current.parent:
                 break
             current = current.parent
+
+
+def has_private_write_access(fd: int, metadata: os.stat_result) -> bool:
+    """Accept ordinary owner writes and demonstrably private Linux user groups."""
+    if metadata.st_mode & stat.S_IWOTH:
+        return False
+    if not metadata.st_mode & stat.S_IWGRP:
+        return True
+    try:
+        # An extended ACL can grant write access outside the owning group.
+        os.getxattr(fd, "system.posix_acl_access")
+    except OSError as exc:
+        if exc.errno != errno.ENODATA:
+            return False
+    else:
+        return False
+    try:
+        sources: dict[str, list[str]] = {}
+        for line in Path("/etc/nsswitch.conf").read_text().splitlines():
+            database, _, provider = line.partition("#")[0].partition(":")
+            if database.strip() in {"passwd", "group", "initgroups"}:
+                sources[database.strip()] = provider.split()
+        # Directory services can support lookup without complete enumeration.
+        if not all("files" in sources.get(name, ()) for name in ("passwd", "group")):
+            return False
+        if any(set(providers) - {"files", "systemd"} for providers in sources.values()):
+            return False
+        owner = pwd.getpwuid(metadata.st_uid)
+        gid = metadata.st_gid
+        if gid != owner.pw_gid:
+            return False
+        groups = [group for group in grp.getgrall() if group.gr_gid == gid]
+        return (
+            len(groups) == 1
+            and groups[0].gr_name == owner.pw_name
+            and set(groups[0].gr_mem) <= {owner.pw_name}
+            and all(account.pw_uid == owner.pw_uid for account in pwd.getpwall() if account.pw_gid == gid)
+        )
+    except (KeyError, OSError, UnicodeError):
+        return False
+
+
+def _check_destination_parents(destinations: Sequence[Path], uid: int) -> None:
+    checked: set[Path] = set()
+    for destination in destinations:
+        parent = destination.parent
+        while not parent.exists() and not parent.is_symlink() and parent != parent.parent:
+            parent = parent.parent
+        if parent in checked:
+            continue
+        _safe_ancestors((parent,), uid)
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            metadata = os.fstat(fd)
+            if metadata.st_uid != uid or not has_private_write_access(fd, metadata):
+                raise ValueError(f"installer destination parent requires private write access: {str(parent)!r}")
+        finally:
+            os.close(fd)
+        checked.add(parent)
 
 
 def _prerequisites(env: Mapping[str, str]) -> dict[str, object]:
@@ -483,6 +562,12 @@ def build_plan(argv: Sequence[str], env: Mapping[str, str]) -> dict[str, object]
         "chooser": config / "config.json", "state": state,
     }
     _safe_ancestors((home, data_home, config_home, state_home, bin_root), os.getuid())
+    destinations = [semantic_paths["manifest"], semantic_paths["command"], state]
+    if request["bash"] == "enable" or (request["bash"] == "disable" and semantic_paths["bashrc"].exists()):
+        destinations.append(semantic_paths["bashrc"])
+    if request["autostart"] == "enable" or (request["autostart"] == "disable" and semantic_paths["autostart"].exists()):
+        destinations.append(semantic_paths["autostart"])
+    _check_destination_parents(destinations, os.getuid())
     fingerprint = _sha256([_fact(path) for path in semantic_paths.values()])
     config_absent = not config.exists()
     lock = config / "lifecycle.lock"

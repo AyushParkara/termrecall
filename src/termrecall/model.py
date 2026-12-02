@@ -104,6 +104,34 @@ class PiBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class CodexBinding:
+    session_id: str
+    session_file: str
+
+    def __post_init__(self) -> None:
+        _require_bounded_string(self.session_id, "Codex session ID", MAX_ID_CHARS)
+        _require_bounded_string(self.session_file, "Codex session file", MAX_PATH_CHARS)
+        if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", self.session_id) is None:
+            raise ValueError("invalid Codex session ID")
+        path = PurePosixPath(self.session_file)
+        if not path.is_absolute() or ".." in path.parts or not self.session_file.isprintable() or not path.name.endswith(".jsonl"):
+            raise ValueError("invalid Codex session file")
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalPlacement:
+    window_id: str
+    tab_index: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.window_id, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", self.window_id) is None:
+            raise ValueError("invalid terminal window ID")
+        _require_non_negative_integer(self.tab_index, "tab_index")
+        if self.tab_index >= MAX_ITEMS:
+            raise ValueError("invalid terminal tab index")
+
+
+@dataclass(frozen=True, slots=True)
 class ShellRecord:
     shell_id: str
     identity: ProcessIdentity
@@ -113,13 +141,22 @@ class ShellRecord:
     command: CommandRecord | None
     termination: TerminationKind | None
     pi_binding: PiBinding | None = None
+    placement: TerminalPlacement | None = None
+    codex_binding: CodexBinding | None = None
 
     def __post_init__(self) -> None:
+        if self.placement is not None and not isinstance(self.placement, TerminalPlacement):
+            raise ValueError("invalid terminal placement")
         if self.pi_binding is not None and (
             not isinstance(self.pi_binding, PiBinding) or self.command is None
             or not self.command.active or self.termination is not None
         ):
             raise ValueError("Pi binding requires an active command")
+        if self.codex_binding is not None and (
+            not isinstance(self.codex_binding, CodexBinding) or self.pi_binding is not None
+            or self.command is None or not self.command.active or self.termination is not None
+        ):
+            raise ValueError("Codex binding requires an active command")
         _require_bounded_string(self.shell_id, "shell_id", MAX_ID_CHARS)
         _require_bounded_string(self.adapter, "adapter", MAX_ID_CHARS)
         _require_bounded_string(self.cwd, "cwd", MAX_PATH_CHARS)
@@ -401,6 +438,7 @@ def _command_from_dict(value: object) -> CommandRecord:
 def _shell_to_dict(shell: ShellRecord) -> dict[str, object]:
     return {
         **({"pi_binding": {"session_id": shell.pi_binding.session_id, "session_file": shell.pi_binding.session_file}} if shell.pi_binding else {}),
+        **({"codex_binding": {"session_id": shell.codex_binding.session_id, "session_file": shell.codex_binding.session_file}} if shell.codex_binding else {}),
         "shell_id": shell.shell_id,
         "identity": _identity_to_dict(shell.identity),
         "adapter": shell.adapter,
@@ -408,12 +446,29 @@ def _shell_to_dict(shell: ShellRecord) -> dict[str, object]:
         "last_sequence": shell.last_sequence,
         "command": None if shell.command is None else _command_to_dict(shell.command),
         "termination": None if shell.termination is None else shell.termination.value,
+        **({"placement": {"window_id": shell.placement.window_id, "tab_index": shell.placement.tab_index}}
+           if shell.placement else {}),
     }
 
 
 def _shell_from_dict(value: object) -> ShellRecord:
     payload = dict(_mapping(value, "shell"))
+    placement = None
+    if "placement" in payload:
+        raw_placement = _mapping(payload.pop("placement"), "placement")
+        _require_exact_keys(raw_placement, {"window_id", "tab_index"}, "placement")
+        placement = TerminalPlacement(
+            _string(raw_placement["window_id"], "window_id"),
+            _integer(raw_placement["tab_index"], "tab_index"),
+        )
     binding = None
+    codex_binding = None
+    if "codex_binding" in payload:
+        codex = _mapping(payload.pop("codex_binding"), "codex_binding")
+        _require_exact_keys(codex, {"session_id", "session_file"}, "codex_binding")
+        codex_binding = CodexBinding(
+            _string(codex["session_id"], "session_id"), _string(codex["session_file"], "session_file")
+        )
     if "pi_binding" in payload:
         raw = _mapping(payload.pop("pi_binding"), "pi_binding")
         _require_exact_keys(raw, {"session_id", "session_file"}, "pi_binding")
@@ -442,6 +497,8 @@ def _shell_from_dict(value: object) -> ShellRecord:
         None if command_value is None else _command_from_dict(command_value),
         termination,
         binding,
+        placement,
+        codex_binding,
     )
 
 

@@ -273,6 +273,18 @@ def test_interactive_defaults_when_blank(installer_case) -> None:
     assert result.returncode == 0
 
 
+def test_interactive_can_opt_in_to_window_layout(installer_case) -> None:
+    recorded = installer_case.tmp / "delegate-args"
+    result = installer_case.run(
+        [], env=_interactive_env(installer_case, TR_RECORD_ARGV=str(recorded)),
+        stdin=b"enable\ndisable\npreserve\nenable\n",
+    )
+    assert result.returncode == 0
+    assert b"window membership and tab order" in result.stdout
+    arguments = recorded.read_text().splitlines()
+    assert arguments[arguments.index("--layout") + 1] == "enable"
+
+
 def test_interactive_eof_returns_two(installer_case) -> None:
     result = installer_case.run([], env=_interactive_env(installer_case), stdin=b"")
     assert result.returncode == 2

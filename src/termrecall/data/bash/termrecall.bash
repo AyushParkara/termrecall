@@ -40,8 +40,8 @@ __termrecall_queue() {
     local LC_ALL=C
     length=${#frame}
     [[ -n ${TERMRECALL_BRIDGE_FD-} && $length -lt 4096 ]] || return 0
-    if ! builtin printf '%s\n' "$frame" >&"$TERMRECALL_BRIDGE_FD"; then
-        exec {TERMRECALL_BRIDGE_FD}>&- 2>/dev/null || :
+    if ! { builtin printf '%s\n' "$frame" >&"$TERMRECALL_BRIDGE_FD"; } 2>/dev/null; then
+        { exec {TERMRECALL_BRIDGE_FD}>&-; } 2>/dev/null || :
         unset TERMRECALL_BRIDGE_FD
     fi
     return 0
@@ -65,9 +65,8 @@ __termrecall_start_bridge() {
     TERMRECALL_BRIDGE_PROGRAM=${TERMRECALL_BRIDGE_PROGRAM:-termrecall-bridge}
     TERMRECALL_NONBLOCK_PROGRAM=${TERMRECALL_NONBLOCK_PROGRAM:-termrecall-nonblock}
     coproc TERMRECALL_BRIDGE {
-        # Bash can hang up this process group while the exit event is queued.
-        # Let the bridge drain its pipe and stop at EOF.
-        trap '' HUP
+        # The bridge follows the input pipe. Shell interrupts must not stop it.
+        trap '' HUP INT
         exec "$TERMRECALL_BRIDGE_PROGRAM" --socket "$socket" \
             --shell-id "$TERMRECALL_SHELL_ID" --boot-id "$boot_id" \
             --pid "$$" --start-time "$start_time" \
@@ -75,7 +74,7 @@ __termrecall_start_bridge() {
     }
     TERMRECALL_BRIDGE_FD=${TERMRECALL_BRIDGE[1]}
     if ! "$TERMRECALL_NONBLOCK_PROGRAM" <&"$TERMRECALL_BRIDGE_FD"; then
-        exec {TERMRECALL_BRIDGE_FD}>&- 2>/dev/null || :
+        { exec {TERMRECALL_BRIDGE_FD}>&-; } 2>/dev/null || :
         kill "$TERMRECALL_BRIDGE_PID" 2>/dev/null || :
         unset TERMRECALL_BRIDGE_FD TERMRECALL_BRIDGE_PID
         return 0
@@ -218,7 +217,7 @@ termrecall_uninstall() {
         trap - EXIT
     fi
     if [[ -n ${TERMRECALL_BRIDGE_FD-} ]]; then
-        exec {TERMRECALL_BRIDGE_FD}>&- 2>/dev/null || :
+        { exec {TERMRECALL_BRIDGE_FD}>&-; } 2>/dev/null || :
     fi
     if [[ -n ${TERMRECALL_BRIDGE_PID-} ]]; then
         kill "$TERMRECALL_BRIDGE_PID" 2>/dev/null || :

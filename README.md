@@ -1,6 +1,6 @@
 # TermRecall
 
-Find an older coding conversation, or reopen the terminal tabs from your last workspace. TermRecall runs in GNOME Terminal on Linux Mint 22.3 Cinnamon with Bash and Python 3.12.
+Find an older coding conversation or reopen your last terminal workspace. TermRecall supports Bash capture on Linux Mint 22.3 Cinnamon and uses Python 3.12.
 
 ## Find and reopen your work
 
@@ -15,12 +15,14 @@ For a desktop window with search, checkboxes, and a confirmation screen, run
 `termrecall gui`. Use `termrecall gui --workspace` to start with the last
 captured workspace. [Desktop interface requirements and setup](docs/INSTALL.md#desktop-interface)
 
-Saved history reads local tool stores and works with the commands-only installation. With Bash capture enabled, the picker also offers the last captured workspace, including idle shells. The optional Pi extension records the exact conversation open in each Pi tab. When a captured tab has no verified conversation, choose one from history or open its directory. An ordinary command requires a separate restart approval. Typing `exit` in Bash removes that tab from recovery.
+Saved history reads local tool stores and works with the commands-only installation. With Bash capture enabled, the picker also offers the last captured workspace, including idle shells. The optional Pi extension and Codex hook identify exact conversations for capture-enabled tabs. A saved workspace can reopen idle tabs and resume approved conversations in the same restore. An ordinary command requires a separate restart approval. Typing `exit` in a capture-enabled Bash shell removes that tab from recovery.
+
+Workspace restore uses each tab's recorded terminal emulator. With layout capture enabled, Konsole reports placement over the session bus, Kitty uses a watcher, and GNOME Terminal and XFCE Terminal use a GTK 3 module. Ghostty 1.4 can restore saved window groups, while automatic Ghostty layout capture is still unavailable. TermRecall uses the latest saved checkpoint after a reboot or power loss. [Setup and terminal support](docs/INSTALL.md#preserve-terminal-windows-and-tab-order)
 
 | Tool | Saved conversations | Captured workspace |
 | --- | --- | --- |
 | Pi | Resume an exact conversation | Automatic exact ID with the Pi extension |
-| Codex | Resume an active conversation. Archived entries can require unarchiving. | Choose a saved conversation or open the directory |
+| Codex | Resume an active conversation. Archived entries can require unarchiving. | Exact ID with the optional foreground SessionStart hook |
 | OpenCode | Reopen by session ID | Choose a saved conversation or open the directory |
 | Claude Code | Reopen by session ID from the recorded directory. Automatic exact capture is not available. | Choose a saved conversation or open the directory |
 | Hermes | Reopen by ID in default and named profiles. Interactive resume requires a working Hermes gateway. | Choose a saved conversation or open the directory |

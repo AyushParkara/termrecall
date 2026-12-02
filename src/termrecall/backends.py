@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Mapping
 
 from termrecall.adapters.resume import NATIVE_HISTORY_TOOLS
+from termrecall.model import MAX_ID_CHARS
 from termrecall.sessions import (
     SessionRecord,
     list_sessions,
@@ -42,13 +43,6 @@ from termrecall.sessions import (
 )
 
 from datetime import datetime, timezone
-
-
-# ``item_id`` is also used as an outcome key in terminal adapters, so it stays
-# bounded.  The full composite identity lives in the candidate's own fields;
-# a long composite is digested rather than truncated so two rows can never
-# collapse into one selection.
-_ITEM_ID_MAX_CHARS = 160
 
 
 def relative_time(ts: str) -> str:
@@ -118,8 +112,9 @@ def candidate_item_id(tool: str, store: str, session_id: str) -> str:
     """Stable composite selection identity for one catalog row."""
     composite = ":".join(value.replace("%", "%25").replace(":", "%3A")
                          for value in (tool, store or "default", session_id))
-    if len(composite) <= _ITEM_ID_MAX_CHARS:
+    if len(composite) <= MAX_ID_CHARS:
         return composite
+    # The key must fit restore outcomes while the candidate keeps the full identity.
     digest = hashlib.sha256(composite.encode("utf-8", errors="surrogatepass")).hexdigest()
     return f"::{digest}"
 
@@ -268,13 +263,13 @@ def candidates_from_capture(workspace_items, *, home: Path | None = None) -> lis
                 from termrecall.classifier import _parse_one_simple_command
                 command_text = command.executable or command.display
                 tool = _parse_one_simple_command(command_text).executable
-            binding = getattr(item.shell, "pi_binding", None)
+            binding = getattr(item.shell, "pi_binding", None) or getattr(item.shell, "codex_binding", None)
             native_argv = ()
-            if tool == "pi" and binding is not None:
+            if tool in ("pi", "codex") and binding is not None:
                 from termrecall.adapters.resume import find_resume_adapter
-                from termrecall.pi_capture import resolve_bound_pi
+                from termrecall.recovery import bound_agent_argv
                 if find_resume_adapter(tool) is not None:
-                    native_argv = resolve_bound_pi(binding, home or Path.home())
+                    native_argv = bound_agent_argv(item.shell, tool, home or Path.home())
             candidates.append(RestoreCandidate(
                 item_id=item.item_id,
                 tool=tool,

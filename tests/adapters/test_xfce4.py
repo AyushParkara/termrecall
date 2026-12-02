@@ -6,7 +6,7 @@ import pytest
 
 from termrecall.adapters.base import LaunchItem, _COMMAND_WRAPPER as WRAPPER
 from termrecall.adapters.xfce4 import DEFAULT_LAUNCH_TIMEOUT, Xfce4TerminalAdapter
-from termrecall.model import OutcomeKind, RestorationLevel
+from termrecall.model import OutcomeKind, RestorationLevel, TerminalPlacement
 
 EXECUTABLE = "/usr/bin/xfce4-terminal"
 
@@ -25,6 +25,17 @@ def adapter_with_executable(
 
 def test_adapter_name_is_xfce4_terminal() -> None:
     assert Xfce4TerminalAdapter(lambda _: EXECUTABLE).name == "xfce4-terminal"
+
+
+def test_saved_windows_restore_separately_and_in_order(tmp_path: Path) -> None:
+    actions = adapter_with_executable().plan([
+        LaunchItem("second", tmp_path, None, placement=TerminalPlacement("window-one", 1)),
+        LaunchItem("third", tmp_path, None, placement=TerminalPlacement("window-two", 0)),
+        LaunchItem("first", tmp_path, None, placement=TerminalPlacement("window-one", 0)),
+    ])
+    assert [action.item_ids for action in actions] == [("first", "second"), ("third",)]
+    assert actions[0].argv[1::2] == ("--window", "--tab")
+    assert actions[1].argv[1::2] == ("--window",)
 
 
 def test_detect_uses_injected_executable_resolver() -> None:
@@ -180,7 +191,7 @@ def test_execute_skips_preplanned_unavailable_action(tmp_path: Path) -> None:
     assert "unavailable" in outcome.message
 
 
-def test_execute_maps_timeout_to_retryable_failure(tmp_path: Path) -> None:
+def test_execute_marks_a_running_foreground_launcher_uncertain(tmp_path: Path) -> None:
     secret = "SECRET_COMMAND_BODY"
 
     received: list[float] = []
@@ -194,22 +205,27 @@ def test_execute_maps_timeout_to_retryable_failure(tmp_path: Path) -> None:
     outcome = adapter.execute([action], "attempt-a")[0]
 
     assert received == [0.01]
-    assert outcome.kind is OutcomeKind.FAILURE
+    assert outcome.kind is OutcomeKind.UNCERTAIN
     assert "item-a" in outcome.message
-    assert "retryable" in outcome.message
+    assert "uncertain" in outcome.message
     assert secret not in outcome.message
 
 
-def test_execute_uses_subprocess_run_with_shell_disabled(
+def test_execute_starts_a_shell_disabled_launcher(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     calls: list[tuple[tuple[str, ...], dict[str, object]]] = []
 
-    def fake_run(argv, **kwargs):
-        calls.append((tuple(argv), kwargs))
-        return subprocess.CompletedProcess(argv, 0, "", "")
+    class Process:
+        def wait(self, timeout):
+            assert timeout == DEFAULT_LAUNCH_TIMEOUT
+            return 0
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    def fake_start(argv, **kwargs):
+        calls.append((tuple(argv), kwargs))
+        return Process()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_start)
     action = adapter_with_executable().plan(
         [LaunchItem("item-a", tmp_path, None)]
     )[0]
@@ -220,9 +236,10 @@ def test_execute_uses_subprocess_run_with_shell_disabled(
             action.argv,
             {
                 "shell": False,
-                "text": True,
-                "capture_output": True,
-                "timeout": DEFAULT_LAUNCH_TIMEOUT,
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "start_new_session": True,
             },
         )
     ]

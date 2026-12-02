@@ -23,13 +23,16 @@ from termrecall.installer_contract import (
     InstallManifest,
     IntegrationSetupRequest,
     LifecyclePaths,
+    MAX_PAYLOAD_BYTES,
     ObjectKind,
     OwnedObject,
     SetupRequest,
+    manifest_from_bytes,
     validate_integration_setup_request,
     validate_setup_request,
 )
-from termrecall.lifecycle_fs import capture_before
+from termrecall.lifecycle_fs import ConcurrentLifecycleChange, UnsafeLifecyclePath, capture_before
+from termrecall.paths import resolve_lifecycle_paths_from_env
 
 __all__ = [
     "IntegrationPlan",
@@ -49,6 +52,37 @@ _V1_END = b"# <<< termrecall v1 <<<"
 _LEGACY_BEGIN = b"# BEGIN termrecall"
 _LEGACY_END = b"# END termrecall"
 _PACKAGED_BASH_HOOK = Path(__file__).parent / "data" / "bash" / "termrecall.bash"
+
+
+def bash_capture_enabled() -> bool:
+    return capture_settings()[0]
+
+
+def capture_settings() -> tuple[bool, bool]:
+    """Read Bash and layout preferences from the verified manifest."""
+    try:
+        paths = resolve_lifecycle_paths_from_env(os.environ)
+        uid = os.getuid()
+        raw = capture_before(paths.manifest, uid, max_bytes=MAX_PAYLOAD_BYTES).content
+        if raw is not None:
+            manifest = manifest_from_bytes(raw, paths, uid)
+            return manifest.bash_enabled, manifest.layout_enabled is not False
+    except (OSError, TypeError, ValueError, RuntimeError, UnsafeLifecyclePath, ConcurrentLifecycleChange):
+        pass
+    return False, False
+
+
+def stable_installed_path(path: Path) -> Path:
+    """Use the current-generation link for paths copied into user configuration."""
+    try:
+        paths = resolve_lifecycle_paths_from_env(os.environ)
+        active_generation = paths.current.resolve(strict=True)
+        if active_generation.parent == paths.generations:
+            return paths.current / path.relative_to(active_generation)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return path
+
 
 _DESKTOP_TEMPLATE = (
     b"[Desktop Entry]\n"

@@ -207,6 +207,32 @@ def initial_state() -> EngineState:
     return EngineState(Snapshot(1, 0, 100.0, ()), {}, 0)
 
 
+@pytest.mark.asyncio
+async def test_discovered_kitty_shell_follows_cwd_and_yields_to_hook(server_factory, tmp_path) -> None:
+    from termrecall.protocol import RegisterRequest, RegisterResponse
+
+    server = server_factory()
+    observed = ShellRecord("discovered-kitty-test", IDENTITY, "kitty", str(tmp_path), 0, None, None)
+    server.discover_shells = lambda *_: (observed,)
+
+    await server._refresh_existing_shells()
+    assert server.state.snapshot.shells == (observed,)
+    assert not server.state.registrations
+    assert server.checkpoints.marked == [1]
+
+    observed = ShellRecord(observed.shell_id, IDENTITY, "kitty", "/home/moved", 0, None, None)
+    await server._refresh_existing_shells()
+    assert server.state.snapshot.shells == (observed,)
+
+    response = await server._dispatch(
+        RegisterRequest(SHELL_ID, IDENTITY, "kitty", "/home/hooked", 0), peer_pid=IDENTITY.pid,
+    )
+    assert isinstance(response, RegisterResponse)
+    await server._refresh_existing_shells()
+    assert [(s.shell_id, s.cwd) for s in server.state.snapshot.shells] == [(SHELL_ID, "/home/hooked")]
+    assert server.checkpoints.marked == [1, 2, 3]
+
+
 @pytest.fixture
 def server_factory(tmp_path: Path, initial_state: EngineState, monkeypatch):
     monkeypatch.setattr(

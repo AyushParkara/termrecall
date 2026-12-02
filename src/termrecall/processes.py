@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import errno
+import json
 import os
+import stat
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from termrecall.model import ProcessIdentity
+from termrecall.adapters.konsole_bus import window_sessions
+
+from termrecall.model import MAX_ITEMS, MAX_PATH_CHARS, ProcessIdentity, ShellRecord, TerminalPlacement
 from termrecall.paths import read_boot_id
 
 _MAX_STAT_BYTES = 65_536
@@ -42,6 +47,138 @@ class ProcessStat:
 
 def read_process_start_time(pid: int, proc_root: Path = Path("/proc")) -> int:
     return _read_process_stat(pid, proc_root).start
+
+
+def _layout_rows(runtime_dir: Path, uid: int, name: str, width: int) -> list[list[int]]:
+    """Read only private, bounded layout metadata from a terminal provider."""
+    try:
+        directory = os.open(runtime_dir, _DIRECTORY_FLAGS)
+        try:
+            meta = os.fstat(directory)
+            if meta.st_uid != uid or stat.S_IMODE(meta.st_mode) != 0o700:
+                return []
+            fd = os.open(name, _FILE_FLAGS | os.O_NONBLOCK, dir_fd=directory)
+            try:
+                meta = os.fstat(fd)
+                if not stat.S_ISREG(meta.st_mode) or meta.st_uid != uid or stat.S_IMODE(meta.st_mode) != 0o600:
+                    return []
+                raw = os.read(fd, 32_769)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(directory)
+        if len(raw) > 32_768:
+            return []
+        rows = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        return []
+    if not isinstance(rows, list) or len(rows) > MAX_ITEMS:
+        return []
+    if any(not isinstance(row, list) or len(row) != width
+           or any(type(value) is not int or not 0 <= value < 2**63 for value in row)
+           for row in rows):
+        return []
+    return rows
+
+
+def _kitty_placements(
+    runtime_dir: Path, uid: int, terminal_pid: int, terminal_start: int,
+) -> dict[tuple[int, int], TerminalPlacement]:
+    name = f"kitty-layout-{terminal_pid}-{terminal_start}.json"
+    placements = {}
+    for pid, start, window, tab in _layout_rows(runtime_dir, uid, name, 4):
+        if tab >= MAX_ITEMS or (pid, start) in placements:
+            return {}
+        placements[pid, start] = TerminalPlacement(f"kitty-{terminal_pid}-{terminal_start}-{window}", tab)
+    return placements
+
+
+def _vte_placements(
+    runtime_dir: Path, uid: int, adapter: str, terminal_pid: int, terminal_start: int,
+) -> dict[int, TerminalPlacement]:
+    name = f"{adapter}-layout-{terminal_pid}-{terminal_start}.json"
+    placements = {}
+    for tty, window, tab in _layout_rows(runtime_dir, uid, name, 3):
+        if not tty or tab >= MAX_ITEMS or tty in placements:
+            return {}
+        placements[tty] = TerminalPlacement(f"{adapter}-{terminal_pid}-{terminal_start}-{window}", tab)
+    return placements
+
+
+def discover_terminal_shells(
+    uid: int, boot_id: str, proc_root: Path = Path("/proc"),
+    *, runtime_dir: Path | None = None, layout_enabled: bool = True,
+) -> tuple[ShellRecord, ...]:
+    """Observe local terminal Bash processes without reading command lines or sending input."""
+    shells: list[ShellRecord] = []
+    placements_by_terminal: dict[tuple[int, int], dict[tuple[int, int], TerminalPlacement]] = {}
+    konsole_layouts: dict[tuple[int, int], dict[int, TerminalPlacement]] = {}
+    vte_layouts: dict[tuple[int, int], dict[int, TerminalPlacement]] = {}
+    konsole_deadline = time.monotonic() + 1.25
+    try:
+        entries = sorted(proc_root.iterdir(), key=lambda path: path.name)
+    except OSError:
+        return ()
+    for entry in entries:
+        if len(shells) == MAX_ITEMS:
+            break
+        if not entry.name.isascii() or not entry.name.isdecimal():
+            continue
+        pid = int(entry.name)
+        try:
+            if entry.lstat().st_uid != uid or (entry / "exe").readlink().name != "bash":
+                continue
+            process = _read_process_stat(pid, proc_root)
+            if not process.tty or process.session != pid or process.parent <= 1:
+                continue
+            parent = proc_root / str(process.parent)
+            if parent.lstat().st_uid != uid:
+                continue
+            executable = (parent / "exe").readlink().name
+            adapter = "gnome-terminal" if executable == "gnome-terminal-server" else executable
+            if adapter not in {"kitty", "konsole", "gnome-terminal", "xfce4-terminal"}:
+                continue
+            terminal_start = read_process_start_time(process.parent, proc_root)
+            cwd = str((entry / "cwd").readlink())
+            if not cwd.startswith("/") or not cwd.isprintable() or len(cwd) > MAX_PATH_CHARS:
+                continue
+            if cwd.endswith(" (deleted)") or not Path(cwd).is_dir():
+                continue
+            if (process != _read_process_stat(pid, proc_root)
+                    or terminal_start != read_process_start_time(process.parent, proc_root)):
+                continue
+        except (OSError, ProcessInspectionError):
+            continue
+        identity = ProcessIdentity(boot_id, pid, process.start)
+        placement = None
+        terminal = (process.parent, terminal_start)
+        if layout_enabled and adapter == "kitty" and runtime_dir is not None:
+            if terminal not in placements_by_terminal:
+                placements_by_terminal[terminal] = _kitty_placements(runtime_dir, uid, *terminal)
+            placement = placements_by_terminal[terminal].get((pid, process.start))
+        elif layout_enabled and adapter in {"gnome-terminal", "xfce4-terminal"} and runtime_dir is not None:
+            if terminal not in vte_layouts:
+                vte_layouts[terminal] = _vte_placements(runtime_dir, uid, adapter, *terminal)
+            placement = vte_layouts[terminal].get(process.tty & 0xFFFFFFFF)
+        elif layout_enabled and adapter == "konsole":
+            if terminal not in konsole_layouts:
+                placements = {}
+                for window, children in window_sessions(process.parent, deadline=konsole_deadline).items():
+                    for index, child in enumerate(children):
+                        if child and child not in placements:
+                            placements[child] = TerminalPlacement(f"konsole-{process.parent}-{terminal_start}-{window}", index)
+                konsole_layouts[terminal] = placements
+            placement = konsole_layouts[terminal].get(pid)
+            try:
+                if process != _read_process_stat(pid, proc_root):
+                    continue
+            except (OSError, ProcessInspectionError):
+                continue
+        shells.append(ShellRecord(
+            f"discovered-{adapter}-{boot_id}-{pid}-{process.start}",
+            identity, adapter, cwd, 0, None, None, placement=placement,
+        ))
+    return tuple(shells)
 
 
 def shell_child_matches(
@@ -84,6 +221,62 @@ def shell_child_matches(
         return parent == _read_process_stat(shell.pid, proc_root) and child == _read_process_stat(peer_pid, proc_root)
     except (OSError, ValueError, ProcessInspectionError):
         return False
+
+
+_MAX_HOOK_DEPTH = 4
+
+
+def foreground_descendant_matches(
+    peer_pid: int, shell: ProcessIdentity, boot_id: str, *,
+    proc_root: Path = Path("/proc"),
+) -> bool:
+    """Check a short-lived helper launched by the direct foreground agent.
+
+    Agents such as Codex run hooks as their own child, in a fresh session. The
+    helper is accepted only when a short, stable parent chain leads to the one
+    job Bash is running in the foreground; that job must itself satisfy the
+    exact checks ``shell_child_matches`` applies to an in-process reporter.
+
+    Codex's shared background App Server runs hooks for every terminal in the
+    environment of whichever terminal started it, so a chain through any
+    ``app-server`` process cannot say which tab a thread belongs to and is
+    refused.
+    """
+    try:
+        chain = []
+        pid = peer_pid
+        for _ in range(_MAX_HOOK_DEPTH + 1):
+            stat = _read_process_stat(pid, proc_root)
+            chain.append((pid, stat))
+            if stat.parent == shell.pid:
+                break
+            if stat.parent <= 1:
+                return False
+            pid = stat.parent
+        else:
+            return False
+        if any(stat != _read_process_stat(pid, proc_root) for pid, stat in chain):
+            return False
+        if any(_is_app_server(pid, proc_root) for pid, _ in chain):
+            return False
+    except (OSError, ProcessInspectionError):
+        return False
+    return shell_child_matches(chain[-1][0], shell, boot_id, foreground=True, proc_root=proc_root)
+
+
+def _is_app_server(pid: int, proc_root: Path) -> bool:
+    """True when argv names a shared server, or cannot be read (fail closed)."""
+    try:
+        fd = os.open(f"{proc_root}/{pid}/cmdline", _FILE_FLAGS)
+        try:
+            raw = os.read(fd, 16_385)
+        finally:
+            os.close(fd)
+    except OSError:
+        return True
+    if not raw or len(raw) > 16_384:
+        return True
+    return b"app-server" in raw.split(b"\0")[1:]
 
 
 def _read_process_stat(

@@ -7,7 +7,7 @@ import pytest
 
 from termrecall.adapters.base import LaunchItem, _COMMAND_WRAPPER as WRAPPER
 from termrecall.adapters.gnome import DEFAULT_LAUNCH_TIMEOUT, GnomeTerminalAdapter
-from termrecall.model import OutcomeKind, RestorationLevel
+from termrecall.model import OutcomeKind, RestorationLevel, TerminalPlacement
 
 EXECUTABLE = "/usr/bin/gnome-terminal"
 SERVICE = "GNOME_TERMINAL_SERVICE=:1.17\n"
@@ -45,6 +45,36 @@ def test_detect_uses_injected_executable_resolver() -> None:
     assert not GnomeTerminalAdapter(lambda _: None).detect()
 
 
+def test_saved_windows_restore_separately_and_in_order(tmp_path: Path) -> None:
+    adapter = adapter_with_executable()
+    actions = adapter.plan([
+        LaunchItem("second", tmp_path, None, placement=TerminalPlacement("window-one", 1)),
+        LaunchItem("third", tmp_path, None, placement=TerminalPlacement("window-two", 0)),
+        LaunchItem("first", tmp_path, None, placement=TerminalPlacement("window-one", 0)),
+    ])
+    assert [(action.item_ids[0], action.argv[2]) for action in actions] == [
+        ("first", "--window"), ("second", "--tab"), ("third", "--window"),
+    ]
+
+
+def test_failed_window_lead_never_targets_a_previous_window(tmp_path: Path) -> None:
+    responses = iter(((0, OPENED_TAB), (1, "")))
+
+    def run(argv, **kwargs):
+        status, stdout = next(responses)
+        return subprocess.CompletedProcess(argv, status, stdout, "")
+
+    adapter = adapter_with_executable(run)
+    actions = adapter.plan([
+        LaunchItem("first", tmp_path, None, placement=TerminalPlacement("window-one", 0)),
+        LaunchItem("second", tmp_path, None, placement=TerminalPlacement("window-two", 0)),
+        LaunchItem("third", tmp_path, None, placement=TerminalPlacement("window-two", 1)),
+    ])
+    assert [outcome.kind for outcome in adapter.execute(actions, "failed-window")] == [
+        OutcomeKind.SUCCESS, OutcomeKind.FAILURE, OutcomeKind.SKIP,
+    ]
+
+
 def test_interactive_plan_uses_argv_without_a_shell(tmp_path: Path) -> None:
     action = adapter_with_executable().plan(
         [LaunchItem("item-a", tmp_path, None)]
@@ -76,7 +106,7 @@ def test_approved_command_is_positional_data_in_fixed_wrapper(tmp_path: Path) ->
         "done",
     )
     # The approved command is never interpolated into the wrapper script; its
-    # tokens are passed as positional argv that ``exec "$@"`` runs directly.
+    # tokens are passed as positional argv that ``"$@"`` runs directly.
     assert command not in WRAPPER
     assert "bash -lc" not in WRAPPER
     assert action.level is RestorationLevel.RECONSTRUCTED
@@ -130,8 +160,8 @@ def test_native_arguments_arrive_unchanged(tmp_path: Path) -> None:
         [LaunchItem("a", tmp_path, None, native_argv=native_argv)]
     )
     terminal_argv = action.argv[action.argv.index("--") + 1:]
-    child = subprocess.run(terminal_argv, check=True, cwd=tmp_path, capture_output=True, text=True)
-    assert child.stdout.strip() == repr(list(extra_args))
+    child = subprocess.run(terminal_argv, check=True, cwd=tmp_path, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert child.stdout.splitlines()[0] == repr(list(extra_args))
 
 
 def test_native_command_does_not_run_in_terminal_fallback_directory(
@@ -390,12 +420,20 @@ def test_commands_only_native_resume_keeps_literal_arguments_without_bash_startu
     _install_prior(paths, bash=False, autostart=False)
     paths.bashrc.write_text("touch \"$HOME/startup-ran\"\n")
     program = tmp_path / "pi"
-    program.write_text(f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+    # Record whether ~/.bashrc had run by the time the native command started.
+    program.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\nprint(json.dumps(sys.argv[1:]), flush=True)\n"
+        "open(os.path.join(os.environ['HOME'], 'seen'), 'w').write(str(os.path.exists(os.path.join(os.environ['HOME'], 'startup-ran'))))\n"
+    )
     program.chmod(0o700)
     monkeypatch.setenv("PATH", os.pathsep.join((str(tmp_path), os.environ["PATH"])))
     native = ("pi", "--session", "path with 'quotes'", "", "$1", "\n")
     adapter = GnomeTerminalAdapter(lambda name: "/bin/true" if name == "gnome-terminal" else shutil.which(name))
     action, = adapter.plan((LaunchItem("native", tmp_path, None, native),))
-    child = subprocess.run(action.argv[action.argv.index("--") + 1:], capture_output=True, text=True, check=True)
-    assert json.loads(child.stdout) == list(native[1:])
-    assert not (home / "startup-ran").exists()
+    # The tab ends in an interactive shell (which does read ~/.bashrc); EOF on stdin ends it.
+    child = subprocess.run(
+        action.argv[action.argv.index("--") + 1:], capture_output=True, text=True, check=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert json.loads(child.stdout.splitlines()[0]) == list(native[1:])
+    assert (home / "seen").read_text() == "False"  # startup files did not run before the command
