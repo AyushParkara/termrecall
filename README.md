@@ -59,17 +59,6 @@ termrecall uninstall --yes                     # removes app + Bash + autostart;
 termrecall uninstall --yes --purge-state        # also quarantines and deletes recovery state
 ```
 
-## Development and release checks
-
-```bash
-python3.12 -m venv .venv
-.venv/bin/pip install '.[test]'
-.venv/bin/python -m pytest -q -m 'not desktop'
-.venv/bin/python -m compileall -q src tests
-```
-
-The desktop smoke test is opt-in and opens real GNOME Terminal windows only when `TERMRECALL_DESKTOP_TEST=1`. Release acceptance also requires the manual Linux Mint procedure in [docs/acceptance/linux-mint-22.3.md](docs/acceptance/linux-mint-22.3.md).
-
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE) and [THIRD_PARTY.md](THIRD_PARTY.md).

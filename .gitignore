@@ -16,9 +16,6 @@ dist/
 venv/
 env/
 
-# pytest
-.pytest_cache/
-
 # Isolated development worktrees
 .worktrees/
 
@@ -32,10 +29,6 @@ env/
 
 # uv lock (project uses no runtime deps)
 uv.lock
-
-# Coverage
-.coverage
-htmlcov/
 
 # Local development docs (not for public repo)
 docs/internal-dev/
