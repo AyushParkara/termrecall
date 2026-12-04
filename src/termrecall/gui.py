@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 
-from termrecall.backends import RestoreCandidate, candidates_from_timestamp, relative_time
+from termrecall.backends import RestoreCandidate, candidates_from_timestamp, relative_time, tool_display_name
 from termrecall.smart_query import apply_query, parse_query
 
 
@@ -267,7 +267,7 @@ class Picker:
         self.visible_ids = {row.item_id for row in rows}
         self.model.clear()
         for row in rows:
-            tool = {"pi": "Pi", "codex": "Codex", "opencode": "OpenCode", "hermes": "Hermes"}.get(row.tool, row.tool)
+            tool = tool_display_name(row.tool)
             self.model.append((
                 row.item_id in self.selected, tool, row.display_name,
                 row.cwd, relative_time(row.last_activity), row.item_id,

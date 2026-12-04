@@ -100,6 +100,13 @@ MARKER_NAME = ".termrecall-generation.json"
 _MAX_READ = 1_048_576
 
 
+NO_INSTALLED_MANIFEST = (
+    "no installed manifest. setup, autostart, and uninstall manage integrations "
+    "installed by ./install.sh; a pip, pipx, or uv tool install provides the "
+    "commands only. See docs/INSTALL.md."
+)
+
+
 class LifecycleError(Exception):
     """A lifecycle refusal carrying the exit code to return."""
 
@@ -771,10 +778,10 @@ def _cleanup_superseded_generations(
 
 def _read_prior_manifest(paths: LifecyclePaths, uid: int) -> InstallManifest:
     if not paths.manifest.exists():
-        raise LifecycleError(LifecycleExit.REFUSED, "no installed manifest")
+        raise LifecycleError(LifecycleExit.REFUSED, NO_INSTALLED_MANIFEST)
     raw = capture_before(paths.manifest, uid).content
     if raw is None:
-        raise LifecycleError(LifecycleExit.REFUSED, "no installed manifest")
+        raise LifecycleError(LifecycleExit.REFUSED, NO_INSTALLED_MANIFEST)
     return manifest_from_bytes(raw, paths, uid)
 
 
@@ -909,7 +916,7 @@ def plan_uninstall(
             "Removing the application also requires Bash and autostart removal",
         )
     if not paths.manifest.exists():
-        raise LifecycleError(LifecycleExit.REFUSED, "no installed manifest")
+        raise LifecycleError(LifecycleExit.REFUSED, NO_INSTALLED_MANIFEST)
     prior = manifest_from_bytes(paths.manifest.read_bytes(), paths, uid)
     snapshot_paths: list[Path] = [paths.manifest, paths.current, *paths.command_links]
     if request.remove_bash:

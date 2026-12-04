@@ -55,6 +55,11 @@ def _date(value: str, tz=None) -> datetime | None:
     return _local_midnight(day, tz)
 
 
+_SORTS = frozenset({"newest", "oldest", "tool", "directory", "activity"})
+_AFTER_WORDS = frozenset({"after", "since", "from"})
+_BEFORE_WORDS = frozenset({"before", "until", "to"})
+
+
 def parse_query(raw: str, *, now: datetime | None = None, known_tools: set[str] | None = None) -> SessionQuery:
     # Date words are user-facing, so interpret them in the user's local
     # timezone rather than UTC.  Timestamps from stores remain comparable
@@ -69,32 +74,55 @@ def parse_query(raw: str, *, now: datetime | None = None, known_tools: set[str] 
         tz = now.tzinfo
     tokens = raw.casefold().split()
     tools = {x.casefold() for x in (known_tools or {"pi", "codex", "claude", "hermes", "opencode"})}
-    tool = next((token for token in tokens if token in tools), None)
+    tool: str | None = None
+    sort: str | None = None
     after = before = None
     text: list[str] = []
     index = 0
     while index < len(tokens):
         token = tokens[index]
+        # Quoted words are always literal search text ("pi", 'newest').
+        if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+            if literal := token[1:-1]:
+                text.append(literal)
+            index += 1
+            continue
+        # Explicit operators: tool:pi, sort:oldest, after:2026-11-01, before:2026-11-30.
+        key, sep, value = token.partition(":")
+        if sep and value:
+            if key == "tool":
+                tool = value; index += 1; continue
+            if key == "sort" and value in _SORTS:
+                sort = value; index += 1; continue
+            if key in _AFTER_WORDS and (parsed := _date(value, tz)) is not None:
+                after = parsed; index += 1; continue
+            if key in _BEFORE_WORDS and (parsed := _date(value, tz)) is not None:
+                before = _next_local_day(parsed.date(), tz); index += 1; continue
         bare_date = _date(token, tz)
         if bare_date is not None:
             after, before = bare_date, _next_local_day(bare_date.date(), tz)
             index += 1
             continue
-        if token in {"after", "since", "from"} and index + 1 < len(tokens):
-            after = _date(tokens[index + 1], tz); index += 2; continue
-        if token in {"before", "until", "to"} and index + 1 < len(tokens):
-            parsed = _date(tokens[index + 1], tz)
-            before = _next_local_day(parsed.date(), tz) if parsed else None
-            index += 2; continue
+        # Date words only act as operators when a date follows; otherwise
+        # "migrate to postgres" keeps every word as search text.
+        following = _date(tokens[index + 1], tz) if index + 1 < len(tokens) else None
+        if token in _AFTER_WORDS and following is not None:
+            after = following; index += 2; continue
+        if token in _BEFORE_WORDS and following is not None:
+            before = _next_local_day(following.date(), tz); index += 2; continue
         if token == "today":
             start = _local_midnight(now.date(), tz); after, before = start, _next_local_day(now.date(), tz)
         elif token == "yesterday":
             yesterday = now.date() - timedelta(days=1)
             after, before = _local_midnight(yesterday, tz), _local_midnight(now.date(), tz)
-        elif token not in tools and token not in {"newest", "oldest", "tool", "directory", "activity", "sort"}:
+        elif token in tools and tool is None:
+            tool = token
+        elif token in _SORTS and sort is None:
+            sort = token
+        elif token != "sort":
             text.append(token)
         index += 1
-    sort = next((token for token in tokens if token in {"newest", "oldest", "tool", "directory", "activity"}), "newest")
+    sort = sort or "newest"
     return SessionQuery(tool, " ".join(text), after, before, sort)
 
 

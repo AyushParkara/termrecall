@@ -64,8 +64,21 @@ class _UniqueStore(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number: {value!r}") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
+    from termrecall import __version__
+
     parser = argparse.ArgumentParser(prog="termrecall")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(
         dest="command",
         required=True,
@@ -97,7 +110,8 @@ def build_parser() -> argparse.ArgumentParser:
     sessions = commands.add_parser("sessions", help="list restorable agent sessions from tool stores (no server needed)")
     sessions.add_argument("--tool", help="filter by tool name (e.g. codex, pi)")
     sessions.add_argument("--cwd", help="only sessions in this directory")
-    sessions.add_argument("--limit", type=int, default=20, help="max sessions to show")
+    sessions.add_argument("--limit", type=_positive_int, default=20, help="max sessions to show (1 or more)")
+    sessions.add_argument("--json", action="store_true", help="print the sessions as a JSON array")
     doctor = commands.add_parser("doctor", help="check local integration and safety")
     doctor.add_argument("--cleanup-stale-socket", action="store_true", help="remove only a lock-verified stale socket")
     setup = commands.add_parser("setup", help="configure installed Bash, autostart, and chooser integrations")
@@ -149,11 +163,23 @@ def _print_error(response: ErrorResponse, stderr: TextIO) -> int:
     return EXIT_FAILURE
 
 
+_SERVICE_HINT = (
+    "hint: saved conversations work without the capture service: "
+    "termrecall sessions, or termrecall restore --backend timestamp"
+)
+
+
+def _print_service_error(exc: Exception, stderr: TextIO) -> None:
+    print(f"error: {exc}", file=stderr)
+    if isinstance(exc, ServiceUnavailable):
+        print(_SERVICE_HINT, file=stderr)
+
+
 def _request(client: ServiceClient, request: object, stderr: TextIO) -> object | None:
     try:
         response = client.request(request)  # type: ignore[arg-type]
     except (ServiceUnavailable, ValueError) as exc:
-        print(f"error: {exc}", file=stderr)
+        _print_service_error(exc, stderr)
         return None
     if isinstance(response, ErrorResponse):
         _print_error(response, stderr)
@@ -314,7 +340,7 @@ def _list_response(
     try:
         response = _fetch_workspace(client, request)
     except (ServiceUnavailable, ValueError) as exc:
-        print(f"error: {exc}", file=stderr)
+        _print_service_error(exc, stderr)
         return None
     if isinstance(response, ErrorResponse):
         _print_error(response, stderr)
@@ -688,13 +714,23 @@ def _sessions(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr: T
     """List saved conversations directly from the tools' local stores."""
     from termrecall.smart_restore import terminal_text
 
+    from termrecall.sessions import truncated_stores
+
     cands = candidates_from_timestamp(Path.home())
+    for store, kept, found in truncated_stores():
+        print(f"note: read the newest {kept} of {found} files in {terminal_text(store)}; older ones are not listed", file=stderr)
     if args.tool:
         cands = [c for c in cands if c.tool.casefold() == args.tool.casefold()]
     if args.cwd:
         target = os.path.abspath(os.path.expanduser(args.cwd))
         cands = [c for c in cands if os.path.normpath(c.cwd) == target]
     cands = cands[:args.limit]
+    if args.json:
+        fields = ("tool", "session_id", "cwd", "title", "summary", "first_activity", "last_activity",
+                  "resume_command", "unavailable_reason", "store", "source_path")
+        rows = [{name: getattr(c, name) for name in fields} for c in cands]
+        print(json.dumps(rows, ensure_ascii=False, indent=2), file=stdout)
+        return EXIT_OK if cands else EXIT_WARNING
     if not cands:
         print("no restorable sessions found", file=stdout)
         return EXIT_WARNING
@@ -1136,7 +1172,19 @@ def _doctor(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     from termrecall.adapters.registry import create_adapter, detect_adapter
     from termrecall.doctor import cleanup_stale_socket, run_doctor
 
-    paths = _paths()
+    runtime_error = None
+    try:
+        paths = _paths()
+    except ValueError as exc:
+        if args.cleanup_stale_socket:
+            raise
+        runtime_error = str(exc)
+        home = Path.home()
+        paths = XDGPaths(
+            Path("/nonexistent-runtime-dir/termrecall"),
+            Path(os.environ.get("XDG_STATE_HOME", home / ".local/state")) / "termrecall",
+            Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")) / "termrecall",
+        )
     if args.cleanup_stale_socket:
         try:
             identity = cleanup_stale_socket(paths)
@@ -1146,7 +1194,7 @@ def _doctor(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         print(f"removed verified stale socket inode {identity[0]}:{identity[1]}", file=stdout)
         return EXIT_OK
     adapter = create_adapter(detect_adapter(shutil.which) or "gnome-terminal", shutil.which)
-    diagnostics = run_doctor(paths, adapter)
+    diagnostics = run_doctor(paths, adapter, runtime_error=runtime_error)
     for diagnostic in diagnostics:
         print(f"[{diagnostic.status.upper()}] {diagnostic.name}: {diagnostic.message}", file=stdout)
         if diagnostic.remedy:
@@ -1243,6 +1291,7 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         if args.command == "restore" and args.backend == "auto":
             return _restore_from_timestamp(args, stdin, stdout, stderr)
         print(f"error: {exc}", file=stderr)
+        print(_SERVICE_HINT, file=stderr)
         return EXIT_FAILURE
     if args.command == "status":
         return _status(client, stdout, stderr)
@@ -1261,4 +1310,13 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
 
 
 def main() -> None:
-    raise SystemExit(run(sys.argv[1:], sys.stdin, sys.stdout, sys.stderr))
+    try:
+        status = run(sys.argv[1:], sys.stdin, sys.stdout, sys.stderr)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader went away (e.g. ``| head``).  Point stdout at /dev/null so
+        # the interpreter's final flush cannot raise again, and exit quietly.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        status = 128 + signal.SIGPIPE
+    raise SystemExit(status)

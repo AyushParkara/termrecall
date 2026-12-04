@@ -11,6 +11,8 @@ Search or select > pi yesterday api_scraping
 Search or select > 1,2
 ```
 
+Words like `to`, `from`, `since`, `after`, `before`, and `until` filter by date only when a `YYYY-MM-DD` date follows them, so `migrate to postgres` searches for all three words. Use `tool:codex`, `sort:oldest`, `after:2026-11-01`, or `before:2026-11-30` to filter explicitly, and quote a word (`"pi"`) to search for it as plain text.
+
 For a desktop window with search, checkboxes, and a confirmation screen, run
 `termrecall gui`. Use `termrecall gui --workspace` to start with the last
 captured workspace. [Desktop interface requirements and setup](docs/INSTALL.md#desktop-interface)

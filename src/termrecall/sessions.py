@@ -76,6 +76,35 @@ _PREVIEW_MAX_CHARS = 160
 _ID_MAX_CHARS = 128
 # Hard cap on session files read per store root (pathological trees).
 _MAX_FILES_PER_STORE = 5000
+# Stores that hit the cap during the last ``list_sessions`` call, as
+# (store path, files kept, files found).
+_TRUNCATED_STORES: list[tuple[str, int, int]] = []
+
+
+def truncated_stores() -> list[tuple[str, int, int]]:
+    """Stores whose oldest files were left out by the last scan."""
+    return list(_TRUNCATED_STORES)
+
+
+def _newest_files(paths: Iterable[Path], store: Path) -> list[Path]:
+    """Keep the newest ``_MAX_FILES_PER_STORE`` files by modification time.
+
+    Directory order is arbitrary, so capping before sorting could drop the
+    newest conversations.  The walk itself stays bounded for pathological trees.
+    """
+    found = list(islice(paths, _MAX_FILES_PER_STORE * 20))
+    if len(found) <= _MAX_FILES_PER_STORE:
+        return found
+
+    def modified(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return float("-inf")
+
+    found.sort(key=modified, reverse=True)
+    _TRUNCATED_STORES.append((str(store), _MAX_FILES_PER_STORE, len(found)))
+    return found[:_MAX_FILES_PER_STORE]
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,6 +411,9 @@ class _Head:
     record_count: int = 0
     header_id: str = ""
     message_activity: str = ""
+    # True when a record in the head has a user or assistant role, which is
+    # the evidence generic discovery needs before calling a file a conversation.
+    conversation: bool = False
 
 
 def _plausible_id(value: object) -> str:
@@ -431,6 +463,7 @@ def _scan_head(path: Path, *, pi: bool = False) -> _Head:
     first_activity = ""
     message_activity = None
     count = 0
+    conversation = False
     try:
         with path.open("rb") as handle:
             for raw in _iter_head_lines(handle):
@@ -490,8 +523,11 @@ def _scan_head(path: Path, *, pi: bool = False) -> _Head:
                     activity = _pi_message_timestamp(record)
                     if activity is not None and (message_activity is None or activity > message_activity):
                         message_activity = activity
+                role = _record_role(record, payload)
+                if role in ("user", "assistant"):
+                    conversation = True
                 # Preview: the first genuine user prompt.
-                if not summary and _record_role(record, payload) == "user":
+                if not summary and role == "user":
                     text = _record_text(record, payload)
                     if _is_real_prompt(text):
                         summary = clean_preview(text)
@@ -499,7 +535,7 @@ def _scan_head(path: Path, *, pi: bool = False) -> _Head:
         pass
     return _Head(
         native_id, uuid_id, cwd, summary, title, first_activity, count, header_id,
-        normalize_activity(message_activity),
+        normalize_activity(message_activity), conversation,
     )
 
 
@@ -511,10 +547,12 @@ def _file_record(
     session_id: str,
     cwd: str,
     title: str = "",
+    head: _Head | None = None,
 ) -> SessionRecord:
     """Build a ``SessionRecord`` for one JSONL session file."""
     pi = tool == "pi"
-    head = _scan_head(path, pi=pi)
+    if head is None:
+        head = _scan_head(path, pi=pi)
     resolved_id = head.header_id or session_id or head.native_id
     resolved_cwd = cwd or head.cwd
     last_activity, latest_title = _scan_tail(path, pi=pi)
@@ -736,7 +774,7 @@ def _read_codex_sessions(home: Path, env: Mapping[str, str] | None = None) -> li
         if not root.is_dir():
             continue
         try:
-            paths = list(islice(root.rglob("rollout-*.jsonl*"), _MAX_FILES_PER_STORE))
+            paths = _newest_files(root.rglob("rollout-*.jsonl*"), root)
         except OSError:
             continue
         for path in paths:
@@ -944,7 +982,7 @@ def _read_pi_sessions(
         if not root.is_dir():
             continue
         try:
-            paths = list(islice(root.rglob("*.jsonl"), _MAX_FILES_PER_STORE))
+            paths = _newest_files(root.rglob("*.jsonl"), root)
         except OSError:
             continue
         for path in paths:
@@ -1196,7 +1234,7 @@ def _read_claude_sessions(home: Path, env: Mapping[str, str] | None = None) -> l
         return records
     for project in project_dirs:
         try:
-            paths = list(islice(project.glob("*.jsonl"), _MAX_FILES_PER_STORE))
+            paths = _newest_files(project.glob("*.jsonl"), project)
         except OSError:
             continue
         for path in paths:
@@ -1233,6 +1271,10 @@ _NON_AGENT_DOTDIRS = {
     ".docker", ".vscode", ".idea", ".git", ".pip", ".conda", ".virtualenvs",
     ".fontconfig", ".pki", ".local/share", ".local/state",
     ".codex", ".pi", ".hermes", ".opencode", ".claude",
+    # Editors, sandboxes and cloud CLIs that write JSONL logs, not conversations.
+    ".vscode-server", ".vscode-oss",
+    ".var", ".nix-profile", ".nix-defexpr", ".kube", ".aws", ".azure",
+    ".terraform.d", ".minikube",
 }
 import time as _time
 
@@ -1280,12 +1322,18 @@ def _discover_generic_sessions(home: Path, known_sources: set[Path]) -> list[Ses
                     continue
             except (OSError, RuntimeError):
                 continue
+            head = _scan_head(path)
+            if not head.conversation:
+                # Logs, telemetry and caches carry a UUID and a cwd too; only
+                # files with user or assistant messages are conversations.
+                continue
             record = _file_record(
                 tool_name,
                 path=path,
                 store="default",
                 session_id="",
                 cwd="",
+                head=head,
             )
             if not record.session_id:
                 match = _UUID_RE.search(path.name)
@@ -1326,6 +1374,7 @@ def list_sessions(
     two rows, and a full ID is never truncated.  No agent subprocess is spawned.
     """
     home_path = home()
+    _TRUNCATED_STORES.clear()
     effective_env = discovery_env(home_path, env)
     tools = [tool] if tool else list(_READERS)
     records: list[SessionRecord] = []

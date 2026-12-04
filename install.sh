@@ -18,10 +18,11 @@
 # cleanup so captured child/signal status is never overwritten.
 set -u
 
-USAGE='usage: install.sh [--bash STATE] [--autostart STATE] [--chooser STATE] [--layout STATE]
-       install.sh MODE [--bash STATE] [--autostart STATE] [--chooser STATE] [--layout STATE] [--dry-run]
+USAGE='usage: install.sh [--bash STATE] [--autostart STATE] [--chooser STATE] [--layout STATE] [--online]
+       install.sh MODE [--bash STATE] [--autostart STATE] [--chooser STATE] [--layout STATE] [--online] [--dry-run]
   MODE  := --full | --no-autostart | --commands-only | --upgrade
-  STATE := enable | disable | preserve'
+  STATE := enable | disable | preserve
+  --online  let uv download the setuptools>=77 build dependency once if it is not cached'
 
 # Overridable surfaces for tests; defaults match the plan exactly.
 PYTHON="${PYTHON:-python3.12}"
@@ -37,6 +38,7 @@ AUTOSTART_STATE=""
 CHOOSER_STATE=""
 LAYOUT_STATE=""
 DRY_RUN=no
+ONLINE_BUILD=no
 INTERACTIVE=0
 SOURCE_ROOT=""
 HOME_ROOT=""
@@ -116,6 +118,9 @@ parse_args() {
                 ;;
             --dry-run)
                 DRY_RUN=yes
+                ;;
+            --online)
+                ONLINE_BUILD=yes
                 ;;
             --help|-h)
                 printf '%s\n' "$USAGE"
@@ -205,7 +210,7 @@ preflight_source_permissions() {
                 printf '  The installer only runs from a source tree that only you can write.\n'
                 printf '  Nothing was changed. Stage a private copy and run the installer from it:\n\n'
                 printf '    umask 077 && mkdir -p "$HOME/.cache" && dest=$(mktemp -d "$HOME/.cache/termrecall-src.XXXXXX") && \\\n'
-                printf '      cp -R --no-preserve=mode,ownership -- %s/. "$dest" && \\\n' "$quoted_source"
+                printf '      cp -R -- %s/. "$dest" && \\\n' "$quoted_source"
                 printf '      chmod -R go-w "$dest" && cd "$dest" && ./install.sh%s\n\n' "${ORIGINAL_ARGS:+ $ORIGINAL_ARGS}"
             } >&2
             exit 3
@@ -371,10 +376,18 @@ preflight_build_tools() {
         } >&2
         exit 3
     fi
+    if [ "$ONLINE_BUILD" = yes ] && \
+        ! printf 'setuptools>=77\n' | uv pip compile --offline --no-progress -q - >/dev/null 2>&1; then
+        printf 'install.sh: fetching setuptools>=77 into the uv cache (--online)\n' >&2
+        uv run --no-project --python "$PYTHON" --with 'setuptools>=77' python -c pass >/dev/null || \
+            die 3 "refused: could not fetch setuptools>=77 (check the network connection)"
+    fi
     if ! printf 'setuptools>=77\n' | uv pip compile --offline --no-progress -q - >/dev/null 2>&1; then
         {
             printf 'install.sh: refused: setuptools>=77 is not available offline (the wheel build never uses the network).\n'
-            printf '  Fix, once, while online (fills the uv cache), then re-run install.sh:\n\n'
+            printf '  Re-run with --online to let uv fetch it once (the build itself stays offline):\n\n'
+            printf '    ./install.sh --online%s\n\n' "${ORIGINAL_ARGS:+ $ORIGINAL_ARGS}"
+            printf '  Or fill the uv cache yourself while online, then re-run install.sh:\n\n'
             printf '    uv run --no-project --python 3.12 --with %s python -c pass\n\n' "'setuptools>=77'"
             printf '  Or provide a verified setuptools wheel directory and point uv at it:\n\n'
             printf '    UV_FIND_LINKS=/absolute/path/to/wheels ./install.sh%s\n' "${ORIGINAL_ARGS:+ $ORIGINAL_ARGS}"
