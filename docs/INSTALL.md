@@ -106,6 +106,12 @@ To use the GUI for the supported Cinnamon login chooser, set
 `TERMRECALL_LOGIN_GUI=1` in your desktop session environment and enable both
 autostart and the chooser. If the GUI cannot start, the terminal chooser opens.
 
+### Keyboard shortcut on Cinnamon
+
+A fresh full or interactive `./install.sh` install from a running Cinnamon desktop with the GTK requirements above sets **Super+Shift+T** to open **Live terminals**, if that key combination is available. It leaves existing shortcuts alone. Upgrades, `--commands-only`, headless installs, and pip installs do not set a shortcut. A dry run does not change keyboard settings.
+
+To change or remove it, open **System Settings → Keyboard → Shortcuts → Custom Shortcuts** and select **TermRecall — Live terminals**. If it was not created, you can add a custom shortcut there with the command `~/.local/bin/termrecall gui --live` (use your full home directory path in place of `~`). Changes you make in Cinnamon are yours to keep or remove, including after uninstall.
+
 ## Reconfigure installed integrations (no reinstall)
 
 Public installed commands plan/apply only Bash, autostart, and chooser changes against the manifest-verified current installation. They never build, pip-install, create/switch/delete generations, or remove the application.
