@@ -108,6 +108,7 @@ def _vte_placements(
 def discover_terminal_shells(
     uid: int, boot_id: str, proc_root: Path = Path("/proc"),
     *, runtime_dir: Path | None = None, layout_enabled: bool = True,
+    include_live_only: bool = False,
 ) -> tuple[ShellRecord, ...]:
     """Observe local terminal Bash processes without reading command lines or sending input."""
     shells: list[ShellRecord] = []
@@ -136,8 +137,11 @@ def discover_terminal_shells(
                 continue
             executable = (parent / "exe").readlink().name
             adapter = "gnome-terminal" if executable == "gnome-terminal-server" else executable
+            # Yakuake embeds Konsole but has no restore adapter. Never feed it
+            # into background capture just because we can identify it live.
             if adapter not in {"kitty", "konsole", "gnome-terminal", "xfce4-terminal"}:
-                continue
+                if not (include_live_only and adapter == "yakuake"):
+                    continue
             terminal_start = read_process_start_time(process.parent, proc_root)
             cwd = str((entry / "cwd").readlink())
             if not cwd.startswith("/") or not cwd.isprintable() or len(cwd) > MAX_PATH_CHARS:
@@ -179,6 +183,15 @@ def discover_terminal_shells(
             identity, adapter, cwd, 0, None, None, placement=placement,
         ))
     return tuple(shells)
+
+
+def live_terminal_shells() -> tuple[ShellRecord, ...]:
+    """Scan on demand without using the service, checkpoint, or layout providers."""
+    shells = discover_terminal_shells(
+        os.getuid(), read_boot_id(Path("/proc/sys/kernel/random/boot_id")),
+        layout_enabled=False, include_live_only=True,
+    )
+    return tuple(sorted(shells, key=lambda shell: (shell.adapter, shell.identity.pid)))
 
 
 def shell_child_matches(

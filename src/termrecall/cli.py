@@ -69,9 +69,10 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{status,snapshot,list,restore,gui,sessions,discard,doctor,setup,autostart,uninstall,chooser}",
+        metavar="{status,live,snapshot,list,restore,gui,sessions,discard,doctor,setup,autostart,uninstall,chooser}",
     )
-    commands.add_parser("status", help="show service and durability status")
+    commands.add_parser("status", help="show live detection, capture service, and durability status")
+    commands.add_parser("live", help="list detected open Bash tabs (read-only, no service needed)")
     commands.add_parser("snapshot", help="synchronously save current state")
     commands.add_parser("pi-extension-path", help="print the installed Pi capture extension path")
     commands.add_parser("kitty-watcher-path", help="print the installed Kitty layout watcher path")
@@ -81,6 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     gui = commands.add_parser("gui", help="open the desktop restore picker")
     gui_mode = gui.add_mutually_exclusive_group()
     gui_mode.add_argument("--workspace", action="store_true", help="start on the captured workspace")
+    gui_mode.add_argument("--live", action="store_true", help="start on the live terminals view")
     gui_mode.add_argument("--print-launcher", action="store_true", help="print an app menu desktop entry")
     restore = commands.add_parser("restore", help="restore selected terminal items")
     selection = restore.add_mutually_exclusive_group()
@@ -160,12 +162,32 @@ def _request(client: ServiceClient, request: object, stderr: TextIO) -> object |
     return response
 
 
+def _live(stdout: TextIO, stderr: TextIO, *, list_tabs: bool = False) -> int:
+    from collections import Counter
+    from termrecall.processes import live_terminal_shells
+
+    try:
+        shells = live_terminal_shells()
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"error: live terminal scan failed: {exc}", file=stderr)
+        return EXIT_FAILURE
+    counts = Counter(shell.adapter for shell in shells)
+    detail = ", ".join(f"{adapter}: {count}" for adapter, count in sorted(counts.items()))
+    print(f"live Bash tabs detected: {len(shells)}" + (f" ({detail})" if detail else ""), file=stdout)
+    if list_tabs:
+        for shell in shells:
+            label = " (live only)" if shell.adapter == "yakuake" else ""
+            print(f"  {shell.adapter}{label} · PID {shell.identity.pid} · {shell.cwd}", file=stdout)
+    return EXIT_OK
+
+
 def _status(client: ServiceClient, stdout: TextIO, stderr: TextIO) -> int:
+    live_status = _live(stdout, stderr)
     response = _request(client, StatusRequest(), stderr)
     if not isinstance(response, StatusResponse):
         return EXIT_FAILURE
     print("service: reachable", file=stdout)
-    print(f"registered shells: {response.registered_shells}", file=stdout)
+    print(f"registered shells: {response.registered_shells} (Bash hook registrations, not live detections)", file=stdout)
     print(f"dirty/durable generation: {response.dirty_generation}/{response.durable_generation}", file=stdout)
     print(f"write active: {'yes' if response.write_active else 'no'}", file=stdout)
     print(f"recovery items: {response.recovery_item_count}", file=stdout)
@@ -180,21 +202,7 @@ def _status(client: ServiceClient, stdout: TextIO, stderr: TextIO) -> int:
         or bool(response.diagnostics)
     )
     print(f"durability: {'degraded' if degraded else 'healthy'}", file=stdout)
-    # Also show the timestamp (server-less) backend availability, so the user
-    # knows restore works even without the server.
-    try:
-        from termrecall.backends import candidates_from_timestamp, relative_time
-        from pathlib import Path
-        cands = candidates_from_timestamp(Path.home())
-        if cands:
-            top = cands[0]
-            print(f"timestamp backend: {len(cands)} restorable session(s) (no server needed)", file=stdout)
-            print(f"  most recent: {relative_time(top.last_activity)} [{top.tool}] {top.cwd}", file=stdout)
-        else:
-            print("timestamp backend: no sessions found in tool stores", file=stdout)
-    except Exception:
-        pass
-    return EXIT_WARNING if degraded else EXIT_OK
+    return EXIT_WARNING if degraded or live_status != EXIT_OK else EXIT_OK
 
 
 def _snapshot(client: ServiceClient, stdout: TextIO, stderr: TextIO) -> int:
@@ -1206,12 +1214,14 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
             return EXIT_FAILURE
     if args.command == "sessions":
         return _sessions(args, stdin, stdout, stderr)
+    if args.command == "live":
+        return _live(stdout, stderr, list_tabs=True)
     if args.command == "gui":
         if args.print_launcher:
             return _print_gui_launcher(stdout, stderr)
         from termrecall.gui import run_gui
 
-        return run_gui(workspace_first=args.workspace)
+        return run_gui(workspace_first=args.workspace, live_first=args.live)
     if args.command == "pi-extension-path":
         from termrecall.pi_capture import extension_path
 
