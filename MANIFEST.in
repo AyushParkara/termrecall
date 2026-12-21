@@ -4,3 +4,4 @@ include installer_probe.py
 include install.sh
 include cleanup_private_tree.py
 include docs/INSTALL.md
+include native/termrecall-darwin-process.c

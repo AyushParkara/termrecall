@@ -1,0 +1,55 @@
+name: Qualify private Darwin process inventory
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  darwin-inventory:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            architecture: arm64
+          - runner: macos-15-intel
+            architecture: x86_64
+          - runner: macos-26
+            architecture: arm64
+          - runner: macos-26-intel
+            architecture: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.12'
+      - name: Build with the native SDK and run inventory checks
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.architecture }}
+          PYTHONDONTWRITEBYTECODE: '1'
+          PYTHONPATH: src
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          xcrun --sdk macosx --show-sdk-version
+          xcrun --sdk macosx clang --version
+          python --version
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          test "$(id -u)" -ne 0
+          python -c 'import os, platform, sys; sys.exit(0 if sys.platform == "darwin" and platform.machine() == os.environ["EXPECTED_ARCH"] else "Expected native Darwin Python")'
+          qual_dir=$(mktemp -d "$RUNNER_TEMP/darwin-inventory.XXXXXXXX")
+          export TERMRECALL_DARWIN_TEST_HELPER="$qual_dir/termrecall-darwin-process"
+          xcrun --sdk macosx clang -std=c11 -Wall -Wextra -Werror -O2 \
+            native/termrecall-darwin-process.c -lproc -o "$TERMRECALL_DARWIN_TEST_HELPER"
+          python -m unittest discover -s tests -p 'test_darwin*.py' -v
