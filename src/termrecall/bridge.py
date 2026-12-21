@@ -39,11 +39,13 @@ class Bridge:
         shell_id: str,
         identity: ProcessIdentity,
         adapter: str = "gnome-terminal",
+        shell_kind: str | None = None,
     ) -> None:
         self.socket_path = Path(socket_path)
         self.shell_id = shell_id
         self.identity = identity
         self.adapter = adapter
+        self.shell_kind = shell_kind
         self.capability: str | None = None
         self.next_sequence = 1
         self.cwd: str | None = None
@@ -123,6 +125,7 @@ class Bridge:
             "adapter": self.adapter,
             "cwd": self.cwd,
             "sequence": 0,
+            **({"shell_kind": self.shell_kind} if self.shell_kind is not None else {}),
         })
         if set(response) != {"schema_version", "ok", "response", "capability", "resume_sequence"}:
             raise ValueError("invalid register response")
@@ -161,6 +164,8 @@ class Bridge:
             request.update(command_sequence=event.command_sequence, command=event.command)
         elif event.event_type is EventType.COMMAND_FINISHED:
             request.update(command_sequence=event.command_sequence, exit_status=event.exit_status)
+        elif event.event_type is EventType.TAB_META:
+            request.update(title=event.title or "", profile=event.profile or "")
         return request
 
     def process_frame(self, raw: bytes) -> bool:
@@ -230,6 +235,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--boot-id", required=True)
     parser.add_argument("--pid", type=int, required=True)
     parser.add_argument("--start-time", type=int, required=True)
+    parser.add_argument("--shell-kind", choices=("zsh",))
     parser.add_argument(
         "--adapter",
         choices=sorted(SUPPORTED_ADAPTERS),
@@ -247,6 +253,7 @@ def bridge_main() -> None:
         args.shell_id,
         ProcessIdentity(args.boot_id, args.pid, args.start_time),
         adapter=adapter,
+        shell_kind=args.shell_kind,
     ).run()
 
 

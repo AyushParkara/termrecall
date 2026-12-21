@@ -184,7 +184,7 @@ _KNOWN_NATIVE_RESUME = {
     "hermes": (_HERMES_CONTRACT, ("--resume",)),
     "claude": (_CLAUDE_CONTRACT, ("--resume",)),
 }
-NATIVE_HISTORY_TOOLS = frozenset(_KNOWN_NATIVE_RESUME)
+NATIVE_HISTORY_TOOLS = frozenset(_KNOWN_NATIVE_RESUME) | {"omp", "aider", "gemini", "copilot"}
 
 
 # Executables that must never get a resume probe (shells, editors, coreutils).

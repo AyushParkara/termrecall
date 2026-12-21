@@ -20,6 +20,33 @@ Resolver = Callable[[str], str | None]
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
+# Run the approved argv as a child and open the normal interactive shell when
+# it exits. The noninteractive wrapper skips user startup scripts.
+_ZSH_REPLAY = (
+    'builtin cd -- "$1" || exit; shift; '
+    'trap : INT; (exec -- "$@"); replay_status=$?; '
+    "[ \"$replay_status\" -eq 0 ] || printf 'termrecall: command exited with status %s\\n' \"$replay_status\" >&2; "
+    'exec "$0" -i'
+)
+_ZSH_UNPREFIX = 'args=(); for arg; do args+=("${arg:1}"); done; set -- "${args[@]}"; '
+
+
+def zsh_launch(
+    which: Resolver, item: LaunchItem, command: tuple[str, ...], *, prefix_empty: bool = False,
+) -> tuple[tuple[str, ...], str | None]:
+    shell = which("zsh")
+    if shell is None:
+        return (), "recorded Zsh shell unavailable"
+    if not command:
+        return (shell, "-i"), None
+    args = (str(item.cwd), *command)
+    script = _ZSH_REPLAY
+    if prefix_empty and "" in command:
+        args = tuple("x" + arg for arg in args)
+        script = _ZSH_UNPREFIX + script
+    return (shell, "-f", "-c", script, shell, *args), None
+
+
 def preflight(which: Resolver, item: LaunchItem) -> tuple[tuple[str, ...], str | None]:
     """Return the command to run (empty for a bare shell), or the reason the item is unavailable."""
     if (

@@ -12,8 +12,9 @@ from termrecall.desktop_shortcut import install_default_shortcut
 
 class DesktopShortcutTests(unittest.TestCase):
     def test_headless_install_skips_shortcut(self):
+        home = Path('/home/example')
         with patch.dict(os.environ, {}, clear=True):
-            self.assertFalse(install_default_shortcut(Path.home(), Path.home() / '.config', Path('/bin/termrecall')))
+            self.assertFalse(install_default_shortcut(home, home / '.config', Path('/bin/termrecall')))
 
     def test_cinnamon_registration_and_conflicts(self):
         result = subprocess.run(

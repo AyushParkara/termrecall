@@ -21,6 +21,7 @@ from termrecall.adapters._launch import (
     level_for,
     preflight,
     unavailable,
+    zsh_launch,
 )
 from termrecall.adapters.base import (
     AdapterCapabilities,
@@ -107,13 +108,20 @@ class KittyAdapter:
             command, error = preflight(self._which, item)
             if not error and str(item.cwd) != str(item.cwd).strip():
                 error = "directory unavailable"
+            zsh_tokens = ()
+            if not error and item.shell_kind == "zsh":
+                zsh_tokens, error = zsh_launch(self._which, item, command, prefix_empty=True)
+                if not error and any(token.splitlines() != [token] for token in zsh_tokens):
+                    error = "command arguments unavailable"
             if error:
                 actions[position] = unavailable(item.item_id, error)
                 continue
             if first_position is None:
                 first_position = position
             tab_lines = ["new_tab", f"cd {_session_directory(str(item.cwd))}"]
-            if command:
+            if zsh_tokens:
+                tab_lines.append("launch " + " ".join(_shell_escape(token) for token in zsh_tokens))
+            elif command:
                 if (item.native_argv is not None and (tool := _native_agent(command))
                         and "" not in command and bash_capture_enabled()):
                     tokens = ("bash", "--noprofile", "--rcfile", str(_CAPTURE_STARTUP),

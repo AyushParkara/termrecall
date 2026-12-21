@@ -12,6 +12,10 @@ from termrecall.protocol import (
     ErrorResponse,
     RecoveryItemView,
     RestoreExecuteRequest,
+    RestoreFallbackAction,
+    RestoreFallbackExecuteRequest,
+    RestoreFallbackPreviewRequest,
+    RestoreFallbackPreviewResponse,
     RestoreListRequest,
     RestoreListResponse,
     RestoreOptionsRequest,
@@ -57,6 +61,40 @@ class CaptureController:
         if listed.workspace_id is None:
             raise ValueError("There is no captured workspace to retry.")
         return self._list(RestoreListRequest(listed.workspace_id, attempt_id))
+
+    def preview_alternate(
+        self, workspace_id: str, item_id: str, target_adapter: str, action: RestoreFallbackAction,
+        retry_attempt_id: str | None = None,
+    ) -> RestoreFallbackPreviewResponse:
+        request = RestoreFallbackPreviewRequest(workspace_id, item_id, target_adapter, action, retry_attempt_id)
+        result = self._service().request(request)
+        if isinstance(result, ErrorResponse):
+            raise ServiceUnavailable(result.error.message)
+        if not isinstance(result, RestoreFallbackPreviewResponse) or (
+            result.workspace_id, result.item_id, result.target_adapter, result.action, result.retry_attempt_id
+        ) != (workspace_id, item_id, target_adapter, action, retry_attempt_id):
+            raise ServiceUnavailable("The service returned an unexpected alternate-terminal preview.")
+        return result
+
+    def execute_alternate(
+        self, preview: RestoreFallbackPreviewResponse, *, confirm_uncertain: bool = False,
+    ) -> RestoreResultResponse:
+        try:
+            result = self._service().request(RestoreFallbackExecuteRequest(preview, confirm_uncertain))
+        except ServiceUnavailable as exc:
+            raise ServiceUnavailable(
+                f"{exc} Check your open terminals before attempting another launch."
+            ) from exc
+        if isinstance(result, ErrorResponse):
+            raise ServiceUnavailable(result.error.message)
+        if (
+            not isinstance(result, RestoreResultResponse) or result.workspace_id != preview.workspace_id
+            or len(result.outcomes) != 1 or result.outcomes[0].item_id != preview.item_id
+        ):
+            raise ServiceUnavailable(
+                "The service returned an invalid alternate launch result. Check your open terminals."
+            )
+        return result
 
     def options(
         self, workspace_id: str, item_id: str | RecoveryItemView, attempt_id: str | None = None,
@@ -137,7 +175,12 @@ class CaptureController:
                 approvals.append(item_id)
             elif choice is not False:
                 raise ValueError("The selected action is unavailable. Review the item again.")
-            rows.append((action, item.directory))
+            details = [item.directory]
+            if item.title:
+                details.append(f"Tab title: {item.title}")
+            if item.profile:
+                details.append(f"Terminal profile: {item.profile}")
+            rows.append((action, "\n".join(details)))
 
         request: RestoreExecuteRequest | RestoreRetryRequest
         if attempt_id is None:

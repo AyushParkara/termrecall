@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from termrecall import cli
+from termrecall.live_jobs import LiveTerminal
 from termrecall.model import ProcessIdentity, ShellRecord
 from termrecall.processes import discover_terminal_shells
 from termrecall.protocol import StatusResponse
@@ -40,11 +41,11 @@ class LiveTerminalTests(unittest.TestCase):
         shell = ShellRecord('discovered-yakuake', ProcessIdentity('boot', 21, 1),
                             'yakuake', '/home/example/project', 0, None, None)
         out, err = io.StringIO(), io.StringIO()
-        with patch('termrecall.processes.live_terminal_shells', return_value=(shell,)), patch.object(
+        with patch('termrecall.live_jobs.live_terminal_jobs', return_value=(LiveTerminal(shell, 'btop'),)), patch.object(
             cli, '_service_client', side_effect=AssertionError('unexpected service request'),
         ):
             self.assertEqual(cli.run(['live'], io.StringIO(), out, err), 0)
-        self.assertIn('yakuake (live only) · PID 21 · /home/example/project', out.getvalue())
+        self.assertIn('yakuake (live only) · PID 21 · /home/example/project · Foreground: btop', out.getvalue())
         self.assertEqual(err.getvalue(), '')
 
     def test_status_separates_scan_from_registrations_and_skips_history(self):

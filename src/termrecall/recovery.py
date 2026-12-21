@@ -15,8 +15,10 @@ from pathlib import Path
 
 from termrecall.adapters.base import LaunchAction, LaunchItem, TerminalAdapter
 from termrecall.adapters.registry import SUPPORTED_ADAPTERS
+from termrecall.adapters.resume import NATIVE_HISTORY_TOOLS
 from termrecall.codex_capture import resolve_bound_codex
 from termrecall.pi_capture import resolve_bound_pi
+from termrecall.omp_capture import resolve_bound_omp
 from termrecall.classifier import _parse_one_simple_command
 from termrecall.model import (
     CommandDisposition,
@@ -43,16 +45,27 @@ def captured_agent_tool(command: CommandRecord | None) -> str:
         name = _parse_one_simple_command(command.executable or command.display).executable
     except ValueError:
         return ""
-    return name if name in {"pi", "codex", "opencode", "hermes", "claude", "omp"} else ""
+    return name if name in NATIVE_HISTORY_TOOLS else ""
 
 
-def bound_agent_argv(shell: ShellRecord, tool: str, home: Path) -> tuple[str, ...]:
+def bound_agent_argv(
+    shell: ShellRecord, tool: str, home: Path,
+    *, executable_resolver: Callable[[str], str | None] | None = None,
+) -> tuple[str, ...]:
     """Return native argv only for a verified saved conversation."""
     if tool == "pi":
-        return resolve_bound_pi(shell.pi_binding, home)
-    if tool == "codex":
-        return resolve_bound_codex(shell.codex_binding, home)
-    return ()
+        argv = resolve_bound_pi(shell.pi_binding, home)
+    elif tool == "codex":
+        argv = resolve_bound_codex(shell.codex_binding, home)
+    elif tool == "omp":
+        argv = resolve_bound_omp(shell.omp_binding, home, Path(shell.cwd))
+    else:
+        return ()
+    if argv and executable_resolver is not None:
+        # A relocated Codex store uses env to set CODEX_HOME before invoking Codex.
+        if executable_resolver(tool) is None or (argv[0] != tool and executable_resolver(argv[0]) is None):
+            return ()
+    return argv
 
 
 def reviewed_replay_display(command: CommandRecord | None) -> RedactedDisplay | None:
@@ -304,6 +317,7 @@ def build_attempt(
     missing_executable: set[str] = set()
     unsupported_adapter: set[str] = set()
     unavailable_resume: set[str] = set()
+    unavailable_directory: set[str] = set()
     supports_native_argv = getattr(adapter, "supports_native_argv", False)
     for item_id in selected:
         stored = item_by_id[item_id]
@@ -335,8 +349,10 @@ def build_attempt(
             if tool:
                 if (item_id not in choices and stored.shell.adapter in {"gnome-terminal", "kitty"}
                         and supports_native_argv and not directory_warning):
-                    native_argv = bound_agent_argv(stored.shell, tool, home) or None
-                if item_id not in choices and (not native_argv or executable_resolver(native_argv[0]) is None):
+                    native_argv = bound_agent_argv(
+                        stored.shell, tool, home, executable_resolver=executable_resolver,
+                    ) or None
+                if item_id not in choices and not native_argv:
                     unavailable_resume.add(item_id)
                     continue
             elif command.executable and reviewed_replay_display(command) is not None:
@@ -345,7 +361,16 @@ def build_attempt(
                     missing_executable.add(item_id)
                 else:
                     approved_command = command.executable
-        launches.append(LaunchItem(item_id, directory, approved_command, native_argv, stored.shell.placement))
+        shell_kind = None
+        if stored.shell.adapter in {"gnome-terminal", "kitty"}:
+            shell_kind = stored.shell.shell_kind
+            if shell_kind == "zsh" and (approved_command or native_argv) and directory_warning:
+                unavailable_directory.add(item_id)
+                continue
+        launches.append(LaunchItem(
+            item_id, directory, approved_command, native_argv, stored.shell.placement, shell_kind,
+            title=stored.shell.title, gnome_profile=stored.shell.profile,
+        ))
 
     attempt_id = derive_attempt_id(
         record.workspace_id,
@@ -374,6 +399,10 @@ def build_attempt(
         *(
             LaunchAction((item_id,), (), RestorationLevel.UNAVAILABLE, ("selected conversation unavailable",))
             for item_id in selected if item_id in unavailable_resume
+        ),
+        *(
+            LaunchAction((item_id,), (), RestorationLevel.UNAVAILABLE, ("recorded directory unavailable",))
+            for item_id in selected if item_id in unavailable_directory
         ),
     )
     if missing_executable:

@@ -12,12 +12,14 @@ from typing import Any, Literal, TypeAlias
 from uuid import UUID
 
 from termrecall.adapters.registry import SUPPORTED_ADAPTERS
+from termrecall.tabmeta import MAX_PROFILE_CHARS, MAX_TITLE_CHARS, sanitize_profile, sanitize_title
 from termrecall.model import (
     CommandDisposition,
     CommandRecord,
     OutcomeKind,
     ProcessIdentity,
     CodexBinding,
+    OmpBinding,
     PiBinding,
     ResumeChoices,
     RestorationLevel,
@@ -53,10 +55,12 @@ class EventType(StrEnum):
     PROMPT_READY = "prompt_ready"
     CWD_CHANGED = "cwd_changed"
     EXPLICIT_EXIT = "explicit_exit"
+    TAB_META = "tab_meta"
 
 
 class Operation(StrEnum):
     REGISTER = "register"
+    OMP_SESSION = "omp_session"
     PI_SESSION = "pi_session"
     CODEX_SESSION = "codex_session"
     COMMAND_STARTED = "command_started"
@@ -64,14 +68,24 @@ class Operation(StrEnum):
     PROMPT_READY = "prompt_ready"
     CWD_CHANGED = "cwd_changed"
     EXPLICIT_EXIT = "explicit_exit"
+    TAB_META = "tab_meta"
     STATUS = "status"
     SNAPSHOT = "snapshot"
     RESTORE_LIST = "restore_list"
     RESTORE_OPTIONS = "restore_options"
+    RESTORE_FALLBACK_PREVIEW = "restore_fallback_preview"
+    RESTORE_FALLBACK_EXECUTE = "restore_fallback_execute"
     RESTORE_EXECUTE = "restore_execute"
     RESTORE_RETRY = "restore_retry"
     DISCARD = "discard"
 
+
+class RestoreFallbackAction(StrEnum):
+    RESUME_BOUND = "resume_bound"
+    DIRECTORY_ONLY = "directory_only"
+
+FALLBACK_DIRECTORY_WARNING = "recorded directory unavailable; using an alternate directory"
+FALLBACK_CHANGED_MESSAGE = "restore fallback preview changed; review a fresh preview"
 
 class ErrorCode(StrEnum):
     INVALID_REQUEST = "invalid_request"
@@ -83,12 +97,16 @@ class ErrorCode(StrEnum):
     ATTEMPT_MISMATCH = "attempt_mismatch"
     CONFIRM_UNCERTAIN = "confirm_uncertain"
     ADAPTER_UNAVAILABLE = "adapter_unavailable"
+    FALLBACK_PREVIEW_UNAVAILABLE = "fallback_preview_unavailable"
+    FALLBACK_PREVIEW_CHANGED = "fallback_preview_changed"
     PERSISTENCE_FAILED = "persistence_failed"
     SERVICE_UNAVAILABLE = "service_unavailable"
     INTERNAL_ERROR = "internal_error"
 
 
 _SAFE_EXTERNAL_TEXT_CATALOG = frozenset({
+    FALLBACK_CHANGED_MESSAGE,
+    FALLBACK_DIRECTORY_WARNING,
     "healthy",
     "partial",
     "prior_boot",
@@ -182,6 +200,8 @@ ERROR_MESSAGES: Mapping[ErrorCode, str] = {
     ErrorCode.ATTEMPT_MISMATCH: "recovery attempt rejected",
     ErrorCode.CONFIRM_UNCERTAIN: "retry requires confirmation for an uncertain launch",
     ErrorCode.ADAPTER_UNAVAILABLE: "terminal adapter unavailable",
+    ErrorCode.FALLBACK_PREVIEW_UNAVAILABLE: "restore fallback preview unavailable",
+    ErrorCode.FALLBACK_PREVIEW_CHANGED: FALLBACK_CHANGED_MESSAGE,
     ErrorCode.PERSISTENCE_FAILED: "recovery state was not saved",
     ErrorCode.SERVICE_UNAVAILABLE: "service unavailable",
     ErrorCode.INTERNAL_ERROR: "request could not be completed",
@@ -196,6 +216,8 @@ class LocalEvent:
     command_sequence: int | None = None
     command: str | None = None
     exit_status: int | None = None
+    title: str | None = None
+    profile: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +227,7 @@ class RegisterRequest:
     adapter: str
     cwd: str
     sequence: int
+    shell_kind: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,13 +241,16 @@ class EventRequest:
     command_sequence: int | None = None
     command: str | None = None
     exit_status: int | None = None
+    title: str | None = None
+    profile: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class PiSessionRequest:
     shell_id: str
     command_sequence: int
-    binding: PiBinding | None
+    binding: PiBinding | OmpBinding | None
+    tool: str = "pi"
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +287,24 @@ class RestoreOptionsRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class RestoreFallbackPreviewRequest:
+    workspace_id: str
+    item_id: str
+    target_adapter: str
+    action: RestoreFallbackAction
+    retry_attempt_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreFallbackExecuteRequest:
+    reviewed_preview: RestoreFallbackPreviewResponse
+    confirm_uncertain: bool = False
+
+    @property
+    def workspace_id(self) -> str:
+        return self.reviewed_preview.workspace_id
+
+@dataclass(frozen=True, slots=True)
 class RestoreExecuteRequest:
     workspace_id: str
     selected_item_ids: Sequence[str]
@@ -285,7 +329,8 @@ class DiscardRequest:
 
 ServiceRequest: TypeAlias = (
     RegisterRequest | EventRequest | PiSessionRequest | CodexSessionRequest | StatusRequest | SnapshotRequest | RestoreListRequest
-    | RestoreOptionsRequest | RestoreExecuteRequest | RestoreRetryRequest | DiscardRequest
+    | RestoreOptionsRequest | RestoreFallbackPreviewRequest | RestoreFallbackExecuteRequest
+    | RestoreExecuteRequest | RestoreRetryRequest | DiscardRequest
 )
 
 
@@ -336,6 +381,9 @@ class RecoveryItemView:
     retry_resume_key: str = ""
     launch_uncertain: bool = False
     uncertain_attempt_id: str | None = None
+    fallback_retry_attempt_id: str | None = None
+    title: str = ""
+    profile: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,6 +426,23 @@ class RestoreOptionsResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class RestoreFallbackConversation:
+    tool: str
+    session_id: str
+
+@dataclass(frozen=True, slots=True)
+class RestoreFallbackPreviewResponse:
+    workspace_id: str
+    item_id: str
+    recorded_adapter: str
+    target_adapter: str
+    action: RestoreFallbackAction
+    effective_cwd: str
+    directory_warning: str | None
+    conversation: RestoreFallbackConversation | None
+    retry_attempt_id: str | None = None
+
+@dataclass(frozen=True, slots=True)
 class RestoreResultSummary:
     success: int
     warning: int
@@ -412,7 +477,7 @@ class ErrorResponse:
 
 ServiceResponse: TypeAlias = (
     RegisterResponse | EventResponse | StatusResponse | SnapshotResponse | RestoreListResponse
-    | RestoreOptionsResponse | RestoreResultResponse | DiscardResponse | ErrorResponse
+    | RestoreOptionsResponse | RestoreFallbackPreviewResponse | RestoreResultResponse | DiscardResponse | ErrorResponse
 )
 
 
@@ -589,7 +654,7 @@ def _local_decoder(payload: dict[str, object]) -> LocalEvent:
         EventType.COMMAND_STARTED: {"command_sequence", "command"},
         EventType.COMMAND_FINISHED: {"command_sequence", "exit_status"},
         EventType.PROMPT_READY: {"cwd"}, EventType.CWD_CHANGED: {"cwd"},
-        EventType.EXPLICIT_EXIT: set(),
+        EventType.EXPLICIT_EXIT: set(), EventType.TAB_META: {"title", "profile"},
     }[event_type]
     _exact(payload, base | extra, "local event")
     return LocalEvent(
@@ -598,7 +663,18 @@ def _local_decoder(payload: dict[str, object]) -> LocalEvent:
         _integer(payload["command_sequence"], "command_sequence", 1) if "command_sequence" in extra else None,
         _string(payload["command"], "command", MAX_COMMAND_CHARS, empty=False) if "command" in extra else None,
         _integer(payload["exit_status"], "exit_status", 0, 255) if "exit_status" in extra else None,
+        _wire_title(payload["title"]) if "title" in extra else None,
+        _wire_profile(payload["profile"]) if "profile" in extra else None,
     )
+
+
+def _wire_title(value: object) -> str | None:
+    # An empty or invalid label carries no metadata.
+    return sanitize_title(_string(value, "title", MAX_TITLE_CHARS * 4))
+
+
+def _wire_profile(value: object) -> str | None:
+    return sanitize_profile(_string(value, "profile", MAX_PROFILE_CHARS * 4))
 
 
 def decode_local_frame(raw: bytes) -> LocalEvent:
@@ -612,29 +688,35 @@ def encode_local_frame(event: LocalEvent) -> bytes:
     if event.event_type in (EventType.PROMPT_READY, EventType.CWD_CHANGED): payload["cwd"] = event.cwd
     elif event.event_type is EventType.COMMAND_STARTED: payload.update(command_sequence=event.command_sequence, command=event.command)
     elif event.event_type is EventType.COMMAND_FINISHED: payload.update(command_sequence=event.command_sequence, exit_status=event.exit_status)
+    elif event.event_type is EventType.TAB_META: payload.update(title=event.title or "", profile=event.profile or "")
     raw = _encode_json_line(payload, MAX_LOCAL_FRAME_BYTES, "local frame")
     _local_decoder(_decode_json_line(raw, MAX_LOCAL_FRAME_BYTES, "local frame"))
     return raw
 
 
 def _register(payload: dict[str, object]) -> ServiceRequest:
-    _exact(payload, {"schema_version", "operation", "shell_id", "identity", "adapter", "cwd", "sequence"}, "register request")
+    _exact(payload, {"schema_version", "operation", "shell_id", "identity", "adapter", "cwd", "sequence"}
+           | (payload.keys() & {"shell_kind"}), "register request")
     adapter = _string(payload["adapter"], "adapter", MAX_ID_CHARS, empty=False)
     if adapter not in SUPPORTED_ADAPTERS: raise ValueError("invalid adapter")
-    return RegisterRequest(_id(payload["shell_id"], "shell_id", shell=True), _identity(payload["identity"]), adapter, _absolute(payload["cwd"], "cwd"), _integer(payload["sequence"], "sequence", 0, 0))
+    if "shell_kind" in payload and payload["shell_kind"] != "zsh":
+        raise ValueError("unsupported captured shell kind")
+    return RegisterRequest(_id(payload["shell_id"], "shell_id", shell=True), _identity(payload["identity"]), adapter, _absolute(payload["cwd"], "cwd"), _integer(payload["sequence"], "sequence", 0, 0), payload.get("shell_kind"))
 
 
 def _pi_session(payload: dict[str, object]) -> ServiceRequest:
-    _exact(payload, {"schema_version", "operation", "shell_id", "command_sequence", "binding"}, "Pi session")
+    _exact(payload, {"schema_version", "operation", "shell_id", "command_sequence", "binding"}, "agent session")
+    tool = "omp" if payload["operation"] == Operation.OMP_SESSION else "pi"
+    binding_type = OmpBinding if tool == "omp" else PiBinding
     raw = payload["binding"]
     binding = None
     if raw is not None:
         if not isinstance(raw, dict):
             raise ValueError("invalid Pi binding")
         _exact(raw, {"session_id", "session_file"}, "Pi binding")
-        binding = PiBinding(_string(raw["session_id"], "session_id", MAX_ID_CHARS), _absolute(raw["session_file"], "session_file"))
+        binding = binding_type(_string(raw["session_id"], "session_id", MAX_ID_CHARS), _absolute(raw["session_file"], "session_file"))
     return PiSessionRequest(_id(payload["shell_id"], "shell_id", shell=True),
-                            _integer(payload["command_sequence"], "command_sequence", 1), binding)
+                            _integer(payload["command_sequence"], "command_sequence", 1), binding, tool)
 
 
 def _codex_session(payload: dict[str, object]) -> ServiceRequest:
@@ -652,9 +734,9 @@ def _codex_session(payload: dict[str, object]) -> ServiceRequest:
 
 def _event(payload: dict[str, object], operation: Operation) -> ServiceRequest:
     common = {"schema_version", "operation", "shell_id", "capability", "identity", "sequence"}
-    extra = {Operation.COMMAND_STARTED: {"command_sequence", "command"}, Operation.COMMAND_FINISHED: {"command_sequence", "exit_status"}, Operation.PROMPT_READY: {"cwd"}, Operation.CWD_CHANGED: {"cwd"}, Operation.EXPLICIT_EXIT: set()}[operation]
+    extra = {Operation.COMMAND_STARTED: {"command_sequence", "command"}, Operation.COMMAND_FINISHED: {"command_sequence", "exit_status"}, Operation.PROMPT_READY: {"cwd"}, Operation.CWD_CHANGED: {"cwd"}, Operation.EXPLICIT_EXIT: set(), Operation.TAB_META: {"title", "profile"}}[operation]
     _exact(payload, common | extra, "event request")
-    return EventRequest(operation, _id(payload["shell_id"], "shell_id", shell=True), _capability(payload["capability"]), _identity(payload["identity"]), _integer(payload["sequence"], "sequence", 1), _absolute(payload["cwd"], "cwd") if "cwd" in extra else None, _integer(payload["command_sequence"], "command_sequence", 1) if "command_sequence" in extra else None, _string(payload["command"], "command", MAX_COMMAND_CHARS, empty=False) if "command" in extra else None, _integer(payload["exit_status"], "exit_status", 0, 255) if "exit_status" in extra else None)
+    return EventRequest(operation, _id(payload["shell_id"], "shell_id", shell=True), _capability(payload["capability"]), _identity(payload["identity"]), _integer(payload["sequence"], "sequence", 1), _absolute(payload["cwd"], "cwd") if "cwd" in extra else None, _integer(payload["command_sequence"], "command_sequence", 1) if "command_sequence" in extra else None, _string(payload["command"], "command", MAX_COMMAND_CHARS, empty=False) if "command" in extra else None, _integer(payload["exit_status"], "exit_status", 0, 255) if "exit_status" in extra else None, _wire_title(payload["title"]) if "title" in extra else None, _wire_profile(payload["profile"]) if "profile" in extra else None)
 
 
 def _control(payload: dict[str, object], cls: type[StatusRequest] | type[SnapshotRequest] | type[RestoreListRequest]) -> ServiceRequest:
@@ -689,6 +771,27 @@ def _restore_options(payload: dict[str, object]) -> ServiceRequest:
         _id(payload["workspace_id"], "workspace_id"), _id(payload["item_id"], "item_id"), offset, attempt,
     )
 
+
+def _restore_fallback_preview(payload: dict[str, object]) -> ServiceRequest:
+    retry_id = _id(payload.pop("retry_attempt_id"), "retry_attempt_id") if "retry_attempt_id" in payload else None
+    _exact(payload, {"schema_version", "operation", "workspace_id", "item_id", "target_adapter", "action"},
+           "restore fallback preview request")
+    return RestoreFallbackPreviewRequest(
+        _id(payload["workspace_id"], "workspace_id"),
+        _id(payload["item_id"], "item_id"),
+        _id(payload["target_adapter"], "target_adapter"),
+        _enum(payload["action"], RestoreFallbackAction, "action"),
+        retry_id,
+    )
+
+
+def _restore_fallback_execute(payload: dict[str, object]) -> ServiceRequest:
+    confirmation = _boolean(payload.pop("confirm_uncertain", False), "confirm_uncertain")
+    _exact(payload, {"schema_version", "operation", "reviewed_preview"}, "restore fallback execute request")
+    preview = payload["reviewed_preview"]
+    if not isinstance(preview, dict):
+        raise ValueError("reviewed preview must be an object")
+    return RestoreFallbackExecuteRequest(_fallback_preview_response(preview, set()), confirmation)
 
 def _execute(payload: dict[str, object]) -> ServiceRequest:
     choices = _pop_resume_choices(payload)
@@ -729,16 +832,20 @@ def _discard(payload: dict[str, object]) -> ServiceRequest:
 REQUEST_DECODERS: dict[Operation, Callable[[dict[str, object]], ServiceRequest]] = {
     Operation.REGISTER: _register,
     Operation.PI_SESSION: _pi_session,
+    Operation.OMP_SESSION: _pi_session,
     Operation.CODEX_SESSION: _codex_session,
     Operation.COMMAND_STARTED: lambda p: _event(p, Operation.COMMAND_STARTED),
     Operation.COMMAND_FINISHED: lambda p: _event(p, Operation.COMMAND_FINISHED),
     Operation.PROMPT_READY: lambda p: _event(p, Operation.PROMPT_READY),
     Operation.CWD_CHANGED: lambda p: _event(p, Operation.CWD_CHANGED),
     Operation.EXPLICIT_EXIT: lambda p: _event(p, Operation.EXPLICIT_EXIT),
+    Operation.TAB_META: lambda p: _event(p, Operation.TAB_META),
     Operation.STATUS: lambda p: _control(p, StatusRequest),
     Operation.SNAPSHOT: lambda p: _control(p, SnapshotRequest),
     Operation.RESTORE_LIST: _restore_list,
     Operation.RESTORE_OPTIONS: _restore_options,
+    Operation.RESTORE_FALLBACK_PREVIEW: _restore_fallback_preview,
+    Operation.RESTORE_FALLBACK_EXECUTE: _restore_fallback_execute,
     Operation.RESTORE_EXECUTE: _execute, Operation.RESTORE_RETRY: _retry, Operation.DISCARD: _discard,
 }
 
@@ -752,10 +859,13 @@ def decode_request(raw: bytes) -> ServiceRequest:
 
 def _request_to_dict(request: ServiceRequest) -> dict[str, object]:
     base: dict[str, object] = {"schema_version": 1}
-    if isinstance(request, RegisterRequest): base.update(operation="register", shell_id=request.shell_id, identity=_identity_dict(request.identity), adapter=request.adapter, cwd=request.cwd, sequence=request.sequence)
+    if isinstance(request, RegisterRequest):
+        base.update(operation="register", shell_id=request.shell_id, identity=_identity_dict(request.identity), adapter=request.adapter, cwd=request.cwd, sequence=request.sequence)
+        if request.shell_kind is not None:
+            base["shell_kind"] = request.shell_kind
     elif isinstance(request, PiSessionRequest):
         binding = request.binding
-        base.update(operation="pi_session", shell_id=request.shell_id, command_sequence=request.command_sequence,
+        base.update(operation=f"{request.tool}_session", shell_id=request.shell_id, command_sequence=request.command_sequence,
                     binding=None if binding is None else {"session_id": binding.session_id, "session_file": binding.session_file})
     elif isinstance(request, CodexSessionRequest):
         binding = request.binding
@@ -766,6 +876,7 @@ def _request_to_dict(request: ServiceRequest) -> dict[str, object]:
         if request.operation in (Operation.PROMPT_READY, Operation.CWD_CHANGED): base["cwd"] = request.cwd
         elif request.operation is Operation.COMMAND_STARTED: base.update(command_sequence=request.command_sequence, command=request.command)
         elif request.operation is Operation.COMMAND_FINISHED: base.update(command_sequence=request.command_sequence, exit_status=request.exit_status)
+        elif request.operation is Operation.TAB_META: base.update(title=request.title or "", profile=request.profile or "")
     elif isinstance(request, StatusRequest): base["operation"] = "status"
     elif isinstance(request, SnapshotRequest): base["operation"] = "snapshot"
     elif isinstance(request, RestoreListRequest):
@@ -782,6 +893,19 @@ def _request_to_dict(request: ServiceRequest) -> dict[str, object]:
             base["offset"] = request.offset
         if request.attempt_id is not None:
             base["attempt_id"] = request.attempt_id
+    elif isinstance(request, RestoreFallbackPreviewRequest):
+        base.update(
+            operation=Operation.RESTORE_FALLBACK_PREVIEW, workspace_id=request.workspace_id,
+            item_id=request.item_id, target_adapter=request.target_adapter, action=request.action,
+        )
+        if request.retry_attempt_id is not None:
+            base["retry_attempt_id"] = request.retry_attempt_id
+    elif isinstance(request, RestoreFallbackExecuteRequest):
+        base.update(
+            operation=Operation.RESTORE_FALLBACK_EXECUTE,
+            reviewed_preview=_fallback_preview_dict(request.reviewed_preview),
+            confirm_uncertain=request.confirm_uncertain,
+        )
     elif isinstance(request, RestoreExecuteRequest): base.update(operation="restore_execute", workspace_id=request.workspace_id, selected_item_ids=list(_id_list(request.selected_item_ids, "selected_item_ids", nonempty=True)), approved_item_ids=list(_id_list(request.approved_item_ids, "approved_item_ids")))
     elif isinstance(request, RestoreRetryRequest): base.update(operation="restore_retry", workspace_id=request.workspace_id, attempt_id=request.attempt_id, approved_item_ids=list(_id_list(request.approved_item_ids, "approved_item_ids")))
     elif isinstance(request, DiscardRequest): base.update(operation="discard", workspace_id=request.workspace_id, confirm=request.confirm)
@@ -805,6 +929,7 @@ def _item(value: object) -> RecoveryItemView:
     keys = {"item_id", "shell_id", "reason", "level", "directory", "directory_warning", "replay_display", "replay_eligible", "resume_command", "resume_summary", "resume_session_count"}
     keys.update(set(value) & {
         "agent_tool", "bound_session_id", "retry_resume_key", "launch_uncertain", "uncertain_attempt_id",
+        "fallback_retry_attempt_id", "title", "profile",
     })
     _exact(value, keys, "item")
     warning = value["directory_warning"]; display = value["replay_display"]
@@ -827,6 +952,10 @@ def _item(value: object) -> RecoveryItemView:
         _string(value.get("retry_resume_key", ""), "retry_resume_key", 32),
         _boolean(value.get("launch_uncertain", False), "launch_uncertain"),
         _id(value["uncertain_attempt_id"], "uncertain_attempt_id") if "uncertain_attempt_id" in value else None,
+        _id(value["fallback_retry_attempt_id"], "fallback_retry_attempt_id")
+        if "fallback_retry_attempt_id" in value else None,
+        _wire_title(value.get("title", "")) or "",
+        _wire_profile(value.get("profile", "")) or "",
     )
 
 
@@ -870,6 +999,55 @@ def _option(value: object) -> RestoreOptionView:
     )
 
 
+def _fallback_preview_response(p: dict[str, object], common: set[str]) -> RestoreFallbackPreviewResponse:
+    optional = p.keys() & {"retry_attempt_id"}
+    _exact(p, common | {"workspace_id", "item_id", "recorded_adapter", "target_adapter", "action",
+                       "effective_cwd", "directory_warning", "conversation"} | optional, "restore fallback preview response")
+    recorded = _id(p["recorded_adapter"], "recorded_adapter")
+    target = _id(p["target_adapter"], "target_adapter")
+    if recorded not in SUPPORTED_ADAPTERS or target not in SUPPORTED_ADAPTERS or target == recorded:
+        raise ValueError("invalid fallback preview adapters")
+    action = _enum(p["action"], RestoreFallbackAction, "action")
+    warning = p["directory_warning"]
+    if warning is not None and warning != FALLBACK_DIRECTORY_WARNING:
+        raise ValueError("invalid fallback directory warning")
+    value = p["conversation"]
+    conversation = None
+    if action is RestoreFallbackAction.RESUME_BOUND:
+        if warning is not None or not isinstance(value, dict):
+            raise ValueError("bound preview requires a conversation and no directory warning")
+        _exact(value, {"tool", "session_id"}, "fallback preview conversation")
+        tool = _id(value["tool"], "tool")
+        session_id = _string(value["session_id"], "session_id", MAX_ID_CHARS, empty=False)
+        if tool not in {"pi", "codex", "omp"} or not _NATIVE_SESSION_ID_RE.fullmatch(session_id):
+            raise ValueError("invalid fallback preview conversation")
+        conversation = RestoreFallbackConversation(tool, session_id)
+    elif value is not None:
+        raise ValueError("directory preview cannot contain a conversation")
+    return RestoreFallbackPreviewResponse(
+        _id(p["workspace_id"], "workspace_id"), _id(p["item_id"], "item_id"), recorded, target, action,
+        _absolute(p["effective_cwd"], "effective_cwd"), warning, conversation,
+        _id(p["retry_attempt_id"], "retry_attempt_id") if optional else None,
+    )
+
+
+def _fallback_preview_dict(preview: RestoreFallbackPreviewResponse) -> dict[str, object]:
+    if not isinstance(preview, RestoreFallbackPreviewResponse):
+        raise ValueError("invalid reviewed preview")
+    conversation = preview.conversation
+    if conversation is not None and not isinstance(conversation, RestoreFallbackConversation):
+        raise ValueError("invalid fallback preview conversation")
+    payload = {
+        "workspace_id": preview.workspace_id, "item_id": preview.item_id,
+        "recorded_adapter": preview.recorded_adapter, "target_adapter": preview.target_adapter,
+        "action": preview.action, "effective_cwd": preview.effective_cwd,
+        "directory_warning": preview.directory_warning,
+        "conversation": None if conversation is None else {"tool": conversation.tool, "session_id": conversation.session_id},
+    }
+    if preview.retry_attempt_id is not None:
+        payload["retry_attempt_id"] = preview.retry_attempt_id
+    return payload
+
 def _decode_response_payload(p: dict[str, object]) -> ServiceResponse:
     _schema(p); ok = _boolean(p.get("ok"), "ok"); response = _string(p.get("response"), "response", MAX_ID_CHARS, empty=False)
     common = {"schema_version", "ok", "response"}
@@ -909,6 +1087,8 @@ def _decode_response_payload(p: dict[str, object]) -> ServiceResponse:
             _id(p["tool"], "tool"), _absolute(p["directory"], "directory"), options,
             None if next_offset is None else _integer(next_offset, "next_offset", 1),
         )
+    if response == Operation.RESTORE_FALLBACK_PREVIEW and ok:
+        return _fallback_preview_response(p, common)
     if response == "restore_result" and ok:
         _exact(p, common | {"workspace_id", "attempt_id", "outcomes", "remaining_item_ids"} | (p.keys() & {"summary"}), response)
         outcomes = _object_list(p["outcomes"], "outcomes", _outcome)
@@ -962,7 +1142,14 @@ def _item_dict(item: RecoveryItemView) -> dict[str, object]:
         raise ValueError("directory_warning lacks safe external provenance")
     if item.replay_display is not None and not isinstance(item.replay_display, RedactedDisplay):
         raise ValueError("replay_display lacks classifier provenance")
-    return {"item_id": item.item_id, "shell_id": item.shell_id, "reason": item.reason.value, "level": item.level.value, "directory": item.directory, "directory_warning": None if item.directory_warning is None else item.directory_warning.value, "replay_display": None if item.replay_display is None else item.replay_display.value, "replay_eligible": item.replay_eligible, "resume_command": item.resume_command, "resume_summary": item.resume_summary, "resume_session_count": item.resume_session_count, **({"bound_session_id": item.bound_session_id} if item.bound_session_id else {}), **({"agent_tool": item.agent_tool} if item.agent_tool else {}), **({"retry_resume_key": item.retry_resume_key} if item.retry_resume_key else {}), **({"launch_uncertain": True} if item.launch_uncertain else {}), **({"uncertain_attempt_id": item.uncertain_attempt_id} if item.uncertain_attempt_id is not None else {})}
+    payload = {"item_id": item.item_id, "shell_id": item.shell_id, "reason": item.reason.value, "level": item.level.value, "directory": item.directory, "directory_warning": None if item.directory_warning is None else item.directory_warning.value, "replay_display": None if item.replay_display is None else item.replay_display.value, "replay_eligible": item.replay_eligible, "resume_command": item.resume_command, "resume_summary": item.resume_summary, "resume_session_count": item.resume_session_count, **({"bound_session_id": item.bound_session_id} if item.bound_session_id else {}), **({"agent_tool": item.agent_tool} if item.agent_tool else {}), **({"retry_resume_key": item.retry_resume_key} if item.retry_resume_key else {}), **({"launch_uncertain": True} if item.launch_uncertain else {}), **({"uncertain_attempt_id": item.uncertain_attempt_id} if item.uncertain_attempt_id is not None else {})}
+    if item.title:
+        payload["title"] = item.title
+    if item.profile:
+        payload["profile"] = item.profile
+    if item.fallback_retry_attempt_id is not None:
+        payload["fallback_retry_attempt_id"] = item.fallback_retry_attempt_id
+    return payload
 
 
 def _outcome_dict(item: OutcomeView) -> dict[str, object]:
@@ -1001,6 +1188,8 @@ def _response_to_dict(response: ServiceResponse) -> dict[str, object]:
             ],
             next_offset=response.next_offset,
         )
+    elif isinstance(response, RestoreFallbackPreviewResponse):
+        p.update(response=Operation.RESTORE_FALLBACK_PREVIEW, **_fallback_preview_dict(response))
     elif isinstance(response, RestoreResultResponse):
         p.update(
             response="restore_result", workspace_id=response.workspace_id, attempt_id=response.attempt_id,

@@ -14,11 +14,13 @@ _NAME = "TermRecall — Live terminals"
 
 def install_default_shortcut(home: Path, config_home: Path, executable: Path) -> bool:
     desktops = os.environ.get("XDG_CURRENT_DESKTOP", "").casefold().split(":")
-    session_config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     if (not {"cinnamon", "x-cinnamon"}.intersection(desktops)
             or not os.environ.get("DBUS_SESSION_BUS_ADDRESS")
-            or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-            or home != Path.home() or config_home != session_config):
+            or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))):
+        return False
+    session_home = Path.home()
+    session_config = Path(os.environ.get("XDG_CONFIG_HOME") or session_home / ".config")
+    if home != session_home or config_home != session_config:
         return False
 
     from termrecall.gui import _load_toolkit

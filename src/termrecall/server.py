@@ -19,16 +19,18 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from termrecall.adapters.base import TerminalAdapter
-from termrecall.adapters.registry import SUPPORTED_ADAPTERS, WorkspaceAdapter
+from termrecall.adapters.base import LaunchItem, TerminalAdapter
+from termrecall.adapters.registry import SUPPORTED_ADAPTERS, WorkspaceAdapter, create_adapter
 from termrecall.model import (
     MAX_ITEMS, MAX_OUTCOME_MESSAGE_CHARS, Outcome, OutcomeKind, RecoveryRecord,
-    RestorationLevel, ShellRecord, TerminationKind,
+    RestorationLevel, RestoreAttempt, ShellRecord, TerminationKind,
 )
-from termrecall.paths import read_boot_id
+from termrecall.paths import create_private_directory_at, read_boot_id
 from termrecall.processes import ProcessProbe, foreground_descendant_matches, identity_status, shell_child_matches
 from termrecall.protocol import (
     ERROR_MESSAGES,
+    FALLBACK_CHANGED_MESSAGE,
+    FALLBACK_DIRECTORY_WARNING,
     FALLBACK_ERROR_BYTES,
     MAX_MESSAGE_BYTES,
     RESTORE_OPTIONS_PAGE_SIZE,
@@ -46,6 +48,11 @@ from termrecall.protocol import (
     RegisterResponse,
     ResponseEncodingError,
     RestoreExecuteRequest,
+    RestoreFallbackAction,
+    RestoreFallbackConversation,
+    RestoreFallbackExecuteRequest,
+    RestoreFallbackPreviewRequest,
+    RestoreFallbackPreviewResponse,
     RestoreListRequest,
     RestoreListResponse,
     RestoreOptionView,
@@ -78,11 +85,12 @@ from termrecall.recovery import (
 from termrecall.resume_selection import resume_catalog
 from termrecall.sessions import clean_preview, normalize_activity
 from termrecall.state import EngineState, apply_event, bind_codex_session, bind_pi_session, register_shell
-from termrecall.store import SnapshotStore
+from termrecall.store import SnapshotStore, UnsafeStatePath
 
 _SOCKET_NAME = "service.sock"
 _LOCK_NAME = "service.lock"
 _READ_TIMEOUT = 1.0
+_BOUND_FALLBACK_ADAPTERS = frozenset({"gnome-terminal", "kitty"})
 _STALE_MESSAGE = (
     "service.sock already exists; run termrecall doctor and explicitly clean "
     "a verified stale socket"
@@ -148,6 +156,7 @@ class TermRecallServer:
         process_probe: Callable[[object], ProcessProbe] | None = None,
         discover_shells: Callable[[int, str], tuple[ShellRecord, ...]] | None = None,
         restore_adapter_factory: Callable[[str], TerminalAdapter] | None = None,
+        fallback_executable_resolver: Callable[[str], str | None] = shutil.which,
     ) -> None:
         self.socket_path = Path(socket_path)
         self.service_uid = service_uid
@@ -157,6 +166,7 @@ class TermRecallServer:
         self.store = store
         self.adapter = adapter
         self.restore_adapter_factory = restore_adapter_factory
+        self._fallback_which = fallback_executable_resolver
         self.discover_shells = discover_shells
         self.current_boot_id = read_boot_id() if current_boot_id is None else current_boot_id
         self.home = Path.home() if home is None else Path(home)
@@ -206,21 +216,22 @@ class TermRecallServer:
             bound_socket.bind(anchored_path)
             created = os.stat(_SOCKET_NAME, dir_fd=runtime_fd, follow_symlinks=False)
             created_identity = (created.st_dev, created.st_ino)
-            os.chmod(_SOCKET_NAME, 0o600, dir_fd=runtime_fd, follow_symlinks=False)
             socket_fd = os.open(
                 _SOCKET_NAME,
-                getattr(os, "O_PATH", os.O_RDONLY) | os.O_NOFOLLOW,
+                os.O_PATH | os.O_NOFOLLOW,
                 dir_fd=runtime_fd,
             )
             metadata = os.fstat(socket_fd)
             if (metadata.st_dev, metadata.st_ino) != created_identity:
                 raise UnsafeRuntimePath("service.sock changed during creation")
-            if (
-                not stat.S_ISSOCK(metadata.st_mode)
-                or metadata.st_uid != self.service_uid
-                or stat.S_IMODE(metadata.st_mode) != 0o600
-            ):
+            if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != self.service_uid:
                 raise UnsafeRuntimePath("created service.sock failed safety checks")
+            os.chmod(f"/proc/self/fd/{socket_fd}", 0o600)
+            if stat.S_IMODE(os.fstat(socket_fd).st_mode) != 0o600:
+                raise UnsafeRuntimePath("created service.sock has unsafe permissions")
+            current = os.stat(_SOCKET_NAME, dir_fd=runtime_fd, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != created_identity:
+                raise UnsafeRuntimePath("service.sock changed during creation")
 
             bound_socket.listen(socket.SOMAXCONN)
             server = await _start_unix_server(self.handle_connection, bound_socket)
@@ -419,11 +430,13 @@ class TermRecallServer:
                     return
                 if isinstance(
                     request,
-                    (RestoreExecuteRequest, RestoreRetryRequest, DiscardRequest),
+                    (RestoreExecuteRequest, RestoreFallbackExecuteRequest, RestoreRetryRequest, DiscardRequest),
                 ):
                     response = await self._dispatch_workspace_operation(request)
                 elif isinstance(request, RestoreOptionsRequest):
                     response = await self._restore_options(request)
+                elif isinstance(request, RestoreFallbackPreviewRequest):
+                    response = await asyncio.to_thread(self._restore_fallback_preview, request)
                 else:
                     async with self._dispatch_lock:
                         response = await self._dispatch(
@@ -466,7 +479,7 @@ class TermRecallServer:
 
     async def _dispatch_workspace_operation(
         self,
-        request: RestoreExecuteRequest | RestoreRetryRequest | DiscardRequest,
+        request: RestoreExecuteRequest | RestoreFallbackExecuteRequest | RestoreRetryRequest | DiscardRequest,
     ) -> object:
         async with self._dispatch_lock:
             workspace_lock = self._workspace_locks.setdefault(
@@ -474,6 +487,15 @@ class TermRecallServer:
                 asyncio.Lock(),
             )
         async with workspace_lock:
+            if isinstance(request, RestoreFallbackExecuteRequest):
+                # Keep the workspace lock through the external side effect even
+                # if shutdown cancels the connection waiting for its response.
+                launch = asyncio.create_task(asyncio.to_thread(self._restore_fallback_execute, request))
+                try:
+                    return await asyncio.shield(launch)
+                except asyncio.CancelledError:
+                    await launch
+                    raise
             if isinstance(request, RestoreExecuteRequest):
                 return await self._restore_execute(request)
             if isinstance(request, RestoreRetryRequest):
@@ -682,9 +704,11 @@ class TermRecallServer:
                 }
             if not included_ids:
                 return RestoreListResponse(None, (), ())
+            fallback_retries = self._fallback_retry_attempts(record, included_ids)
             revision = (
                 record.workspace_id, record.source_generation, record.created_at, request.attempt_id,
                 sorted(included_ids), sorted(uncertain_attempts.items()), sorted(retry_choices.items()),
+                sorted(fallback_retries.items()),
             )
             roster_token = hashlib.sha256(repr(revision).encode()).hexdigest()[:32]
             if request.offset and (request.roster_token != roster_token or request.offset >= len(included_ids)):
@@ -698,6 +722,7 @@ class TermRecallServer:
                     retry_resume_key=retry_choices.get(item.item_id, ""),
                     launch_uncertain=item.item_id in uncertain_attempts,
                     uncertain_attempt_id=uncertain_attempts.get(item.item_id),
+                    fallback_retry_attempt_id=fallback_retries.get(item.item_id),
                 )
                 for item in page_items
             )
@@ -767,6 +792,185 @@ class TermRecallServer:
             text = "".join(char if char.isprintable() else " " for char in entry.title or entry.summary)
             options.append(RestoreOptionView(token, entry.session_id, clean_preview(text), entry.last_activity))
         return RestoreOptionsResponse(tool, str(directory), tuple(options), next_offset)
+
+    def _restore_fallback_preview(
+        self, request: RestoreFallbackPreviewRequest,
+    ) -> RestoreFallbackPreviewResponse | ErrorResponse:
+        try:
+            record = self.store.read_recovery()
+        except (OSError, ValueError, UnsafeStatePath):
+            return _error(ErrorCode.PERSISTENCE_FAILED)
+        if record is None or record.workspace_id != request.workspace_id:
+            return _error(ErrorCode.WORKSPACE_MISMATCH)
+        result = self._fallback_plan(record, request)
+        if isinstance(result, ErrorResponse):
+            return result
+        error = self._verify_fallback_retry(record, request.item_id, request.retry_attempt_id)
+        return error if error is not None else result[0]
+
+    def _fallback_plan(
+        self, record: RecoveryRecord, request: RestoreFallbackPreviewRequest,
+    ) -> tuple[RestoreFallbackPreviewResponse, LaunchItem, str] | ErrorResponse:
+        unavailable = ErrorCode.FALLBACK_PREVIEW_UNAVAILABLE
+        target = request.target_adapter
+        if target not in SUPPORTED_ADAPTERS:
+            return _error(unavailable)
+        item = next((item for item in record.items if item.item_id == request.item_id), None)
+        if item is None or item.item_id in record.completed_item_ids:
+            return _error(ErrorCode.UNKNOWN_ITEM)
+
+        shell = item.shell
+        recorded = shell.adapter
+        if recorded not in SUPPORTED_ADAPTERS or target == recorded:
+            return _error(unavailable)
+        cwd = Path(shell.cwd)
+        if not cwd.is_absolute():
+            return _error(unavailable)
+        conversation = None
+        argv = None
+        try:
+            # Registry names are launcher names. Do not instantiate or probe adapters.
+            if self._fallback_which(recorded) is not None:
+                return _error(unavailable)
+            executable = self._fallback_which(target)
+            if executable is None:
+                return _error(ErrorCode.ADAPTER_UNAVAILABLE)
+            effective_cwd, warning = resolve_directory(cwd, self.home)
+            if not effective_cwd.is_absolute():
+                return _error(unavailable)
+            if request.action == RestoreFallbackAction.RESUME_BOUND:
+                if warning or recorded not in _BOUND_FALLBACK_ADAPTERS or target not in _BOUND_FALLBACK_ADAPTERS:
+                    return _error(unavailable)
+                tool = captured_agent_tool(shell.command)
+                binding = {"pi": shell.pi_binding, "codex": shell.codex_binding, "omp": shell.omp_binding}.get(tool)
+                if binding is None:
+                    return _error(unavailable)
+                argv = bound_agent_argv(shell, tool, self.home, executable_resolver=self._fallback_which)
+                if not argv:
+                    return _error(unavailable)
+                conversation = RestoreFallbackConversation(tool, binding.session_id)
+            elif request.action != RestoreFallbackAction.DIRECTORY_ONLY:
+                return _error(ErrorCode.INVALID_REQUEST)
+        except (OSError, ValueError, RuntimeError):
+            return _error(unavailable)
+        preview = RestoreFallbackPreviewResponse(
+            record.workspace_id, item.item_id, recorded, target, request.action, str(effective_cwd),
+            FALLBACK_DIRECTORY_WARNING if warning else None, conversation, request.retry_attempt_id,
+        )
+        return preview, LaunchItem(item.item_id, effective_cwd, None, native_argv=argv), executable
+
+    @staticmethod
+    def _latest_item_attempt(record: RecoveryRecord, item_id: str) -> RestoreAttempt | None:
+        return next((attempt for attempt in reversed(record.attempts)
+                     if any(outcome.item_id == item_id for outcome in attempt.outcomes)), None)
+
+    @staticmethod
+    def _fallback_retry_attempts(record: RecoveryRecord, included_ids: set[str]) -> dict[str, str]:
+        latest = {
+            outcome.item_id: (attempt, outcome.kind)
+            for attempt in record.attempts for outcome in attempt.outcomes
+            if outcome.item_id in included_ids
+        }
+        return {
+            item_id: attempt.attempt_id
+            for item_id, (attempt, kind) in latest.items()
+            if attempt.fallback and kind in (OutcomeKind.SKIP, OutcomeKind.FAILURE, OutcomeKind.UNCERTAIN)
+        }
+
+    @classmethod
+    def _verify_fallback_retry(
+        cls, record: RecoveryRecord, item_id: str, retry_id: str | None,
+        *, confirm_uncertain: bool | None = None,
+    ) -> ErrorResponse | None:
+        latest = cls._latest_item_attempt(record, item_id)
+        outcome = next((o for o in latest.outcomes if o.item_id == item_id), None) if latest else None
+        uncertain = outcome is not None and outcome.kind is OutcomeKind.UNCERTAIN
+        if retry_id is None:
+            if uncertain:
+                return _error(ErrorCode.CONFIRM_UNCERTAIN)
+            if confirm_uncertain or any(
+                attempt.fallback and item_id in attempt.selected_item_ids for attempt in record.attempts
+            ):
+                return _error(ErrorCode.ATTEMPT_MISMATCH)
+        elif latest is None or latest.attempt_id != retry_id or outcome is None or outcome.kind not in (
+            OutcomeKind.SKIP, OutcomeKind.FAILURE, OutcomeKind.UNCERTAIN,
+        ):
+            return _error(ErrorCode.ATTEMPT_MISMATCH)
+        elif uncertain and confirm_uncertain is False:
+            return _error(ErrorCode.CONFIRM_UNCERTAIN)
+        return None
+
+    def _restore_fallback_execute(self, request: RestoreFallbackExecuteRequest) -> object:
+        reviewed = request.reviewed_preview
+        item_id = reviewed.item_id
+        selection = RestoreFallbackPreviewRequest(
+            reviewed.workspace_id, item_id, reviewed.target_adapter, reviewed.action, reviewed.retry_attempt_id,
+        )
+        try:
+            record = self.store.read_recovery()
+            if record is None or record.workspace_id != reviewed.workspace_id:
+                return _error(ErrorCode.WORKSPACE_MISMATCH)
+            retry_error = self._verify_fallback_retry(
+                record, item_id, reviewed.retry_attempt_id, confirm_uncertain=request.confirm_uncertain,
+            )
+            if retry_error is not None:
+                return retry_error
+            plan = self._fallback_plan(record, selection)
+            if isinstance(plan, ErrorResponse) or plan[0] != reviewed:
+                return _error(ErrorCode.FALLBACK_PREVIEW_CHANGED)
+            _, launch_item, executable = plan
+            attempt_id = "fallback-" + hashlib.sha256(
+                repr((record.workspace_id, item_id, reviewed.retry_attempt_id)).encode("utf-8")
+            ).hexdigest()
+            attempt = RestoreAttempt(attempt_id, record.workspace_id, (item_id,), (item_id,), (), fallback=True)
+        except (OSError, ValueError, UnsafeStatePath):
+            return _error(ErrorCode.PERSISTENCE_FAILED)
+
+        try:
+            adapter = (
+                self.restore_adapter_factory(reviewed.target_adapter) if self.restore_adapter_factory is not None
+                else create_adapter(reviewed.target_adapter, self._fallback_which)
+            )
+            if not adapter.detect() or (launch_item.native_argv and not getattr(adapter, "supports_native_argv", False)):
+                return _error(ErrorCode.ADAPTER_UNAVAILABLE)
+            actions = tuple(adapter.plan((launch_item,)))
+            expected_level = RestorationLevel.RECONSTRUCTED if launch_item.native_argv else RestorationLevel.PARTIAL
+            if (
+                len(actions) != 1 or tuple(actions[0].item_ids) != (item_id,)
+                or not actions[0].argv or actions[0].argv[0] != executable
+                or actions[0].level is not expected_level
+            ):
+                return _error(ErrorCode.ADAPTER_UNAVAILABLE)
+        except Exception:
+            return _error(ErrorCode.ADAPTER_UNAVAILABLE)
+
+        try:
+            if self._fallback_plan(record, selection) != plan:
+                return _error(ErrorCode.FALLBACK_PREVIEW_CHANGED)
+            self.store.begin_attempt(attempt, expected_record=record)
+            if self._fallback_plan(record, selection) != plan:
+                outcomes = (Outcome(item_id, OutcomeKind.SKIP, FALLBACK_CHANGED_MESSAGE),)
+            else:
+                try:
+                    outcomes = tuple(adapter.execute(actions, attempt_id))
+                    if (
+                        len(outcomes) != 1 or outcomes[0].item_id != item_id
+                        or not isinstance(outcomes[0].kind, OutcomeKind)
+                    ):
+                        raise ValueError("invalid alternate launch outcomes")
+                    result = outcomes[0]
+                    if reviewed.directory_warning and result.kind is OutcomeKind.SUCCESS:
+                        outcomes = (Outcome(item_id, OutcomeKind.WARNING, reviewed.directory_warning),)
+                    else:
+                        outcomes = (Outcome(item_id, result.kind, result.message[:MAX_OUTCOME_MESSAGE_CHARS]),)
+                except Exception:
+                    outcomes = (Outcome(item_id, OutcomeKind.UNCERTAIN, "launch status uncertain"),)
+            updated = self.store.commit_outcomes(record.workspace_id, attempt, outcomes)
+            if len(updated.completed_item_ids) == len(updated.items):
+                self.store.complete_or_discard(record.workspace_id, discard=False)
+            return self._result(updated, attempt_id, outcomes)
+        except (OSError, ValueError, UnsafeStatePath):
+            return _error(ErrorCode.PERSISTENCE_FAILED)
 
     async def _restore_execute(self, request: RestoreExecuteRequest) -> object:
         async with self._dispatch_lock:
@@ -843,7 +1047,7 @@ class TermRecallServer:
                 ),
                 None,
             )
-            if source is None:
+            if source is None or source.fallback:
                 return _error(ErrorCode.ATTEMPT_MISMATCH)
             retryable = tuple(
                 outcome.item_id
@@ -856,6 +1060,11 @@ class TermRecallServer:
             if not {item_id for item_id, _ in request.resume_choices} <= set(request.approved_item_ids):
                 return _error(ErrorCode.UNKNOWN_ITEM)
             if not retryable:
+                return _error(ErrorCode.ATTEMPT_MISMATCH)
+            if any(
+                latest is not None and latest.fallback
+                for latest in (self._latest_item_attempt(record, item_id) for item_id in retryable)
+            ):
                 return _error(ErrorCode.ATTEMPT_MISMATCH)
             if not request.confirm_uncertain and self._uncertain_attempts(record).keys() & retryable:
                 return _error(ErrorCode.CONFIRM_UNCERTAIN)
@@ -1004,7 +1213,7 @@ class TermRecallServer:
         if (supports_native_argv and item.shell.adapter in {"gnome-terminal", "kitty"}
                 and not item.directory_warning):
             native = bound_agent_argv(item.shell, agent_tool, home or Path.home())
-        binding = item.shell.pi_binding or item.shell.codex_binding
+        binding = item.shell.pi_binding or item.shell.codex_binding or item.shell.omp_binding
         return RecoveryItemView(
             item.item_id,
             item.shell.shell_id,
@@ -1019,6 +1228,8 @@ class TermRecallServer:
             int(bool(native)),
             binding.session_id if native and binding is not None else "",
             agent_tool,
+            title=item.shell.title or "",
+            profile=item.shell.profile or "",
         )
 
     @staticmethod
@@ -1073,8 +1284,7 @@ class TermRecallServer:
                             f"unsafe runtime directory ancestor {component}"
                         ) from exc
                     try:
-                        os.mkdir(component, mode=0o700, dir_fd=parent_fd)
-                        next_fd = os.open(component, flags, dir_fd=parent_fd)
+                        next_fd = create_private_directory_at(parent_fd, component)
                     except OSError as create_exc:
                         raise UnsafeRuntimePath(
                             f"unsafe runtime directory ancestor {component}"
@@ -1086,14 +1296,14 @@ class TermRecallServer:
                 os.close(parent_fd)
                 parent_fd = next_fd
             try:
-                os.mkdir(name, mode=0o700, dir_fd=parent_fd)
-                os.chmod(name, 0o700, dir_fd=parent_fd, follow_symlinks=False)
+                runtime_fd = create_private_directory_at(parent_fd, name)
             except FileExistsError:
-                pass
-            try:
-                runtime_fd = os.open(name, flags, dir_fd=parent_fd)
+                try:
+                    runtime_fd = os.open(name, flags, dir_fd=parent_fd)
+                except OSError as exc:
+                    raise UnsafeRuntimePath("runtime path is not a safe directory") from exc
             except OSError as exc:
-                raise UnsafeRuntimePath("runtime path is not a safe directory") from exc
+                raise UnsafeRuntimePath("runtime path could not be created safely") from exc
         finally:
             os.close(parent_fd)
 
@@ -1111,13 +1321,18 @@ class TermRecallServer:
         return runtime_fd
 
     def _open_lock(self, runtime_fd: int) -> int:
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
-            fd = os.open(
-                _LOCK_NAME,
-                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
-                0o600,
-                dir_fd=runtime_fd,
-            )
+            try:
+                fd = os.open(_LOCK_NAME, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=runtime_fd)
+            except FileExistsError:
+                fd = os.open(_LOCK_NAME, flags, dir_fd=runtime_fd)
+            else:
+                try:
+                    os.fchmod(fd, 0o600)
+                except BaseException:
+                    os.close(fd)
+                    raise
         except OSError as exc:
             raise UnsafeRuntimePath("unsafe service.lock") from exc
         try:

@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -46,3 +47,18 @@ def read_boot_id(path: Path = Path("/proc/sys/kernel/random/boot_id")) -> str:
         return str(UUID(value))
     except ValueError as exc:
         raise ValueError("invalid Linux boot ID") from exc
+
+
+def create_private_directory_at(parent_fd: int, name: str) -> int:
+    """Create and open a Linux directory with exact mode under any umask."""
+    os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(name, os.O_PATH | flags, dir_fd=parent_fd)
+    try:
+        if os.fstat(fd).st_uid != os.getuid():
+            raise PermissionError("new directory has unexpected owner")
+        # O_PATH can open the directory even if umask removed owner access.
+        os.chmod(f"/proc/self/fd/{fd}", 0o700)
+        return os.open(".", os.O_RDONLY | flags, dir_fd=fd)
+    finally:
+        os.close(fd)

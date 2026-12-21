@@ -22,7 +22,7 @@ _CAPTURE_STARTUP = Path(__file__).resolve().parents[1] / "data" / "bash" / "resu
 
 def _native_agent(argv: tuple[str, ...]) -> str:
     """Identify the agent in the native resume forms TermRecall constructs."""
-    if argv[0] in {"pi", "codex", "opencode", "hermes"}:
+    if argv[0] in {"pi", "codex", "opencode", "hermes", "omp"}:
         return argv[0]
     if len(argv) >= 3 and argv[0] == "env":
         store_var = {"codex": "CODEX_HOME", "opencode": "XDG_DATA_HOME", "hermes": "HERMES_HOME"}.get(argv[2])
@@ -49,6 +49,9 @@ class LaunchItem:
     approved_command: str | None
     native_argv: tuple[str, ...] | None = None
     placement: TerminalPlacement | None = None
+    shell_kind: str | None = None
+    title: str | None = None
+    gnome_profile: str | None = None
 
 
 def group_tabs(items: Sequence[LaunchItem], positions: Iterable[int]) -> tuple[tuple[int, ...], ...]:

@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically record visible coding-agent process names and TTY sessions
+
+[Timer]
+OnStartupSec=15s
+OnUnitInactiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

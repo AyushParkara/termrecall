@@ -68,7 +68,9 @@ def parse_query(raw: str, *, now: datetime | None = None, known_tools: set[str] 
     else:
         tz = now.tzinfo
     tokens = raw.casefold().split()
-    tools = {x.casefold() for x in (known_tools or {"pi", "codex", "claude", "hermes", "opencode"})}
+    from termrecall.adapters.resume import NATIVE_HISTORY_TOOLS
+
+    tools = {x.casefold() for x in (known_tools or NATIVE_HISTORY_TOOLS)}
     tool = next((token for token in tokens if token in tools), None)
     after = before = None
     text: list[str] = []

@@ -23,6 +23,10 @@ class ProcessInspectionError(RuntimeError):
     """Raised when process absence cannot be proven safely."""
 
 
+class ProcessFilesystemError(ProcessInspectionError):
+    """The process filesystem itself could not be opened."""
+
+
 class ProcessStatus(StrEnum):
     ALIVE = "alive"
     DEAD = "dead"
@@ -295,7 +299,13 @@ def _is_app_server(pid: int, proc_root: Path) -> bool:
 def _read_process_stat(
     pid: int, proc_root: Path = Path("/proc")
 ) -> ProcessStat:
-    """Read Linux stat metadata through a no-follow, directory-anchored path."""
+    return _read_process_entry(pid, proc_root)[0]
+
+
+def _read_process_entry(
+    pid: int, proc_root: Path = Path("/proc"), *, uid: int | None = None,
+) -> tuple[ProcessStat, str, str]:
+    """Read stat, comm and process state from one directory-anchored sample."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         raise ProcessInspectionError("process PID must be a positive integer")
 
@@ -306,7 +316,7 @@ def _read_process_stat(
         try:
             root_fd = os.open(proc_root, _DIRECTORY_FLAGS)
         except OSError as exc:
-            raise ProcessInspectionError("unable to open process filesystem") from exc
+            raise ProcessFilesystemError("unable to open process filesystem") from exc
 
         try:
             pid_fd = os.open(str(pid), _DIRECTORY_FLAGS, dir_fd=root_fd)
@@ -315,6 +325,8 @@ def _read_process_stat(
                 raise FileNotFoundError(pid) from exc
             raise ProcessInspectionError("unable to open process directory") from exc
 
+        if uid is not None and os.fstat(pid_fd).st_uid != uid:
+            raise PermissionError(pid)
         try:
             stat_fd = os.open("stat", _FILE_FLAGS, dir_fd=pid_fd)
         except OSError as exc:
@@ -328,7 +340,7 @@ def _read_process_stat(
             raise ProcessInspectionError("unable to read process stat") from exc
         if len(data) > _MAX_STAT_BYTES:
             raise ProcessInspectionError("process stat is oversized")
-        return _parse_process_stat(pid, data)
+        return _parse_process_entry(pid, data)
     finally:
         for fd in (stat_fd, pid_fd, root_fd):
             if fd is not None:
@@ -381,17 +393,16 @@ def current_identity(
 
 
 def _parse_process_stat(pid: int, data: bytes) -> ProcessStat:
-    try:
-        text = data.decode("ascii")
-    except UnicodeDecodeError as exc:
-        raise ProcessInspectionError("process stat is not ASCII") from exc
+    return _parse_process_entry(pid, data)[0]
 
-    close_paren = text.rfind(")")
+
+def _parse_process_entry(pid: int, data: bytes) -> tuple[ProcessStat, str, str]:
+    close_paren = data.rfind(b")")
     if close_paren < 0:
         raise ProcessInspectionError("process stat has no command terminator")
 
-    prefix = text[:close_paren]
-    open_paren = prefix.find("(")
+    prefix = data[:close_paren]
+    open_paren = prefix.find(b"(")
     if open_paren < 0:
         raise ProcessInspectionError("process stat has no command opener")
     try:
@@ -401,7 +412,11 @@ def _parse_process_stat(pid: int, data: bytes) -> ProcessStat:
     if stat_pid != pid:
         raise ProcessInspectionError("process stat PID does not match")
 
-    suffix = text[close_paren + 1 :].split()
+    comm = data[open_paren + 1 : close_paren].decode("utf-8", errors="replace")
+    try:
+        suffix = data[close_paren + 1 :].decode("ascii").split()
+    except UnicodeDecodeError as exc:
+        raise ProcessInspectionError("process stat fields are not ASCII") from exc
     if len(suffix) <= 19:
         raise ProcessInspectionError("process stat is truncated")
     try:
@@ -411,4 +426,4 @@ def _parse_process_stat(pid: int, data: bytes) -> ProcessStat:
         raise ProcessInspectionError("process stat has an invalid start time") from exc
     if start_time < 0:
         raise ProcessInspectionError("process stat has a negative start time")
-    return ProcessStat(*fields)
+    return ProcessStat(*fields), comm, suffix[0]
