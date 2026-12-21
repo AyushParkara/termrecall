@@ -13,7 +13,7 @@ from typing import TextIO
 
 from termrecall.adapters.base import LaunchItem
 from termrecall.adapters.registry import create_history_adapter, detect_history_adapter
-from termrecall.backends import RestoreCandidate, _resume_command_for, candidates_from_timestamp, relative_time
+from termrecall.backends import RestoreCandidate, _resume_command_for, candidates_from_timestamp, relative_time, tool_display_name
 from termrecall.model import OmpBinding, Outcome, OutcomeKind
 from termrecall.omp_capture import resolve_bound_omp
 from termrecall.pi_capture import pi_file_matches
@@ -59,9 +59,7 @@ def _render_page(
     print(f"  {terminal_heading(f'{label} {start}–{end} of {total}', stdout)}  ·  Page {page}/{pages}", file=stdout)
     for offset, candidate in enumerate(visible, 1):
         number = start + offset - 1
-        tool = {"pi": "Pi", "omp": "Oh My Pi", "codex": "Codex", "opencode": "OpenCode", "hermes": "Hermes"}.get(
-            candidate.tool, clean_preview(candidate.tool) or "Shell",
-        )
+        tool = tool_display_name(candidate.tool, clean_preview(candidate.tool) or "Shell")
         if candidate.store != "default":
             tool += f" ({terminal_text(candidate.store)})"
         age = relative_time(candidate.last_activity)

@@ -40,6 +40,7 @@ from termrecall.installer_probe import (
     plan_to_bytes,
 )
 from termrecall.lifecycle import (
+    NO_INSTALLED_MANIFEST,
     LifecycleError,
     execute_integration_setup,
     execute_setup,
@@ -128,7 +129,7 @@ def _verify_generation_executables(generation: Path, uid: int) -> None:
 def _verify_installation(paths: LifecyclePaths, uid: int) -> object:
     """Load and strictly verify the manifest, current, generation, executables."""
     if not paths.manifest.exists():
-        raise LifecycleError(LifecycleExit.REFUSED, "no installed manifest")
+        raise LifecycleError(LifecycleExit.REFUSED, NO_INSTALLED_MANIFEST)
     manifest = manifest_from_bytes(paths.manifest.read_bytes(), paths, uid)
     generation = paths.generations / manifest.generation_id
     _verify_symlink(paths.current, str(generation), uid)

@@ -28,6 +28,8 @@ For example, enter `codex today atlas` to find today's Codex sessions for a proj
 
 The picker previews the action and working directory before opening the terminal. Use `q` to cancel, or add `--directory-only` to open a shell in the project without resuming the agent. If the picker finds no sessions, run a supported coding tool locally and try again. Opening a conversation requires the original tool and a supported terminal emulator.
 
+Words like `to`, `from`, `since`, `after`, `before`, and `until` filter by date only when a `YYYY-MM-DD` date follows them, so `migrate to postgres` searches for all three words. Use `tool:codex`, `sort:oldest`, `after:2026-11-01`, or `before:2026-11-30` to filter explicitly, and quote a word (`"pi"`) to search for it as plain text.
+
 ## Install
 
 For saved-history browsing on Linux x86-64 with a compatible glibc and Python 3.12+, install the [PyPI wheel](https://pypi.org/project/termrecall/) into a virtual environment.
