@@ -69,29 +69,43 @@ jobs:
           "$build_env/bin/python" -m twine check --strict "$dist_dir"/*.whl "$dist_dir"/*.tar.gz
           python -m venv "$check_env"
           "$check_env/bin/python" -m pip install --no-index --no-deps "$dist_dir"/*.whl
-          "$check_env/bin/python" - <<'PY'
-          import os
+          DIST_DIR="$dist_dir" "$check_env/bin/python" - <<'PY'
+          import os, platform, subprocess
           from importlib.resources import files
+          from pathlib import Path
+
+          arch = platform.machine()
+          wheels = list(Path(os.environ['DIST_DIR']).glob('*.whl'))
+          assert len(wheels) == 1, wheels
+          wheel_name = wheels[0].name
+          assert 'universal2' not in wheel_name, f'single-arch wheel falsely tagged universal2: {wheel_name}'
+          assert wheel_name.endswith(f'_{arch}.whl'), f'wheel arch mismatch for {arch}: {wheel_name}'
 
           package = files('termrecall')
           for name in ('termrecall-nonblock', 'termrecall-darwin-process'):
               helper = package.joinpath('libexec', name)
               assert helper.is_file() and os.access(helper, os.X_OK), f'missing executable {name}'
+              lipo = subprocess.check_output(['lipo', '-archs', str(helper)], text=True).strip()
+              assert lipo == arch, f'{name} built for {lipo!r}, expected {arch!r}'
           plist = package.joinpath('data', 'launchd', 'io.github.ayushparkara.termrecall.agents.plist')
           assert plist.is_file(), 'missing launchd plist template'
           PY
           "$check_env/bin/termrecall" --help
           "$check_env/bin/termrecall" launchd-plist-path
+          "$check_env/bin/termrecall" launchd-plist --executable "$check_env/bin/termrecall" | grep -F "$check_env/bin/termrecall"
           "$check_env/bin/termrecall" ttys
           "$check_env/bin/termrecall" agents
           XDG_STATE_HOME="$state_home" "$check_env/bin/termrecall" agents --collect
           test -s "$state_home/termrecall/agents-current-boot.json"
           XDG_STATE_HOME="$state_home" "$check_env/bin/termrecall" agents --previous-boot | grep -Fx 'No automatic observation from an earlier boot.'
-          "$check_env/bin/python" - <<'PY'
+          DIST_DIR="$dist_dir" "$check_env/bin/python" - <<'PY'
           import asyncio, os, socket
-          from tempfile import TemporaryDirectory
           from pathlib import Path
-          from termrecall.paths import read_boot_id, resolve_paths
+          from tempfile import TemporaryDirectory
+          from termrecall.cli import _production_server
+          from termrecall.client import ServiceClient
+          from termrecall.paths import XDGPaths, read_boot_id, resolve_paths
+          from termrecall.protocol import StatusRequest, StatusResponse
           from termrecall.server import get_peer_credentials
 
           boot = read_boot_id()
@@ -105,5 +119,30 @@ jobs:
           finally:
               a.close()
               b.close()
-          print('Darwin boot_id, paths, and peer credentials verified:', boot, creds)
+
+          async def verify_server():
+              with TemporaryDirectory(prefix='tr-srv-') as tmp:
+                  root = Path(tmp).resolve()
+                  run_dir = root / 'run'
+                  state_dir = root / 'state'
+                  cfg_dir = root / 'cfg'
+                  run_dir.mkdir(mode=0o700)
+                  state_dir.mkdir(mode=0o700)
+                  cfg_dir.mkdir(mode=0o700)
+                  srv_paths = XDGPaths(run_dir, state_dir, cfg_dir)
+                  server = _production_server(srv_paths, state_root=root)
+                  await server.start()
+                  stop = asyncio.Event()
+                  task = asyncio.create_task(server.serve(stop))
+                  try:
+                      client = ServiceClient(srv_paths.runtime_dir / 'service.sock')
+                      response = await asyncio.to_thread(client.request, StatusRequest())
+                      assert isinstance(response, StatusResponse), response
+                  finally:
+                      stop.set()
+                      await task
+                      await server.close()
+
+          asyncio.run(verify_server())
+          print('Darwin boot_id, paths, peer credentials, and live server verified:', boot, creds)
           PY

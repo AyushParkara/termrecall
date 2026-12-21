@@ -156,6 +156,42 @@ class DarwinPublicTests(unittest.TestCase):
         self.assertIn('io.github.ayushparkara.termrecall.agents', plist_path.read_text(encoding='utf-8'))
         self.assertEqual(stderr.getvalue(), '')
 
+    def test_launchd_plist_renders_xml_escaped_executable(self):
+        stdout, stderr = StringIO(), StringIO()
+        exe = '/Applications/R&D <test>/termrecall'
+        self.assertEqual(run(['launchd-plist', '--executable', exe], StringIO(), stdout, stderr), 0)
+        rendered = stdout.getvalue()
+        self.assertIn('<string>/Applications/R&amp;D &lt;test&gt;/termrecall</string>', rendered)
+        self.assertNotIn('__TERMRECALL_BIN__', rendered)
+        self.assertEqual(stderr.getvalue(), '')
+
+    def test_launchd_plist_rejects_relative_executable(self):
+        stdout, stderr = StringIO(), StringIO()
+        self.assertNotEqual(run(['launchd-plist', '--executable', 'relative/termrecall'], StringIO(), stdout, stderr), 0)
+        self.assertEqual(stdout.getvalue(), '')
+        self.assertIn('absolute path', stderr.getvalue())
+
+    def test_setup_wheel_tag_never_labels_single_arch_darwin_as_universal2(self):
+        import importlib.util
+
+        if importlib.util.find_spec('setuptools.command.bdist_wheel') is None:
+            self.skipTest('setuptools.command.bdist_wheel not installed')
+        spec = importlib.util.spec_from_file_location('termrecall_setup', Path(__file__).resolve().parents[1] / 'setup.py')
+        module = importlib.util.module_from_spec(spec)
+        with patch('setuptools.setup'):
+            spec.loader.exec_module(module)
+        for arch, expected in (
+            ('arm64', 'macosx_11_0_arm64'),
+            ('x86_64', 'macosx_10_13_x86_64'),
+        ):
+            with self.subTest(arch=arch), patch.object(
+                module._bdist_wheel, 'get_tag', return_value=('cp312', 'cp312', 'macosx_10_13_universal2'),
+            ), patch.object(module.sys, 'platform', 'darwin'), patch.object(
+                module.sys_platform, 'machine', return_value=arch,
+            ):
+                instance = module.bdist_wheel.__new__(module.bdist_wheel)
+                self.assertEqual(instance.get_tag(), ('py3', 'none', expected))
+
     def test_darwin_device_snapshot_round_trip(self):
         # Verify Darwin-encoded dev_t (major=16, minor=7) passes agent_snapshot validation.
         from termrecall.agent_snapshot import _validate_tty_rows

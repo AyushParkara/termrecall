@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import platform as sys_platform
 import shlex
 import subprocess
 import sys
@@ -57,9 +58,17 @@ class BinaryDistribution(Distribution):
 
 class bdist_wheel(_bdist_wheel):
     def get_tag(self) -> tuple[str, str, str]:
-        # The helper is a standalone executable with no Python ABI dependency.
-        _, _, platform = super().get_tag()
-        return "py3", "none", platform
+        # The helpers are standalone executables with no Python ABI dependency.
+        _, _, plat = super().get_tag()
+        if sys.platform == "darwin" and plat.endswith("_universal2"):
+            arch = sys_platform.machine()
+            if arch == "arm64":
+                # Apple silicon requires macOS 11.0+.
+                plat = "macosx_11_0_arm64"
+            elif arch == "x86_64":
+                prefix = plat[: -len("universal2")]
+                plat = f"{prefix}x86_64"
+        return "py3", "none", plat
 
 
 setup(distclass=BinaryDistribution, cmdclass={"build_py": build_py, "bdist_wheel": bdist_wheel})

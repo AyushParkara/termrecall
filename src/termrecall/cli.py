@@ -108,6 +108,8 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("omp-extension-path", help="print the installed Oh My Pi capture extension path")
     commands.add_parser("zsh-hook-path", help="print the installed Zsh capture hook path")
     commands.add_parser("launchd-plist-path", help="print the installed macOS launchd agent plist template path")
+    launchd = commands.add_parser("launchd-plist", help="render the macOS launchd agent plist for an installed termrecall binary")
+    launchd.add_argument("--executable", help="absolute path to the termrecall executable (defaults to PATH lookup)")
     commands.add_parser("kitty-watcher-path", help="print the installed Kitty layout watcher path")
     commands.add_parser("gtk-layout-path", help="print the installed GTK 3 terminal layout module path")
     commands.add_parser("codex-hook-command", help="print the command for the optional Codex SessionStart hook")
@@ -162,6 +164,13 @@ def build_parser() -> argparse.ArgumentParser:
     tmux.add_argument("--socket", required=True, help="absolute path to the existing tmux socket")
     tmux.add_argument("--session", required=True, help="exact tmux session ID, such as '$1'")
     tmux.add_argument("--preview", action="store_true", help="show the session identity without attaching")
+    tmux_save = commands.add_parser("tmux-save", help="save live tmux session, window, and pane directories to a private JSON file")
+    tmux_save.add_argument("--socket", required=True, help="absolute path to the existing tmux socket")
+    tmux_save.add_argument("--out", required=True, help="absolute path for the private mode-0600 snapshot file")
+    tmux_recreate = commands.add_parser("tmux-recreate", help="review and recreate tmux windows/panes as plain shells in saved directories")
+    tmux_recreate.add_argument("--socket", required=True, help="absolute path to the target tmux socket")
+    tmux_recreate.add_argument("--file", required=True, help="absolute path to the saved tmux layout snapshot")
+    tmux_recreate.add_argument("--preview", action="store_true", help="print planned tmux actions without creating sessions")
     doctor = commands.add_parser("doctor", help="check local integration and safety")
     doctor.add_argument("--cleanup-stale-socket", action="store_true", help="remove only a lock-verified stale socket")
     setup = commands.add_parser("setup", help="configure installed Bash, autostart, and chooser integrations")
@@ -1525,6 +1534,51 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         return _open_t3_thread(args.url, stdin, stdout, stderr)
     if args.command == "attach-tmux":
         return _attach_tmux(args, stdin, stdout, stderr)
+    if args.command == "tmux-save":
+        from termrecall.lifecycle_fs import ConcurrentLifecycleChange, UnsafeLifecyclePath
+        from termrecall.multiplexers import save_tmux_layout
+        from termrecall.smart_restore import terminal_text
+
+        try:
+            panes = save_tmux_layout(args.socket, Path(args.out))
+        except (OSError, RuntimeError, ValueError, ConcurrentLifecycleChange, UnsafeLifecyclePath) as exc:
+            print(f"error: {terminal_text(str(exc))}", file=stderr)
+            return EXIT_FAILURE
+        print(f"Saved {len(panes)} tmux pane(s) to {terminal_text(args.out)}", file=stdout)
+        return EXIT_OK
+    if args.command == "tmux-recreate":
+        from termrecall.multiplexers import load_tmux_layout, plan_tmux_recreate, recreate_tmux_sessions
+        from termrecall.smart_restore import terminal_text
+
+        if not args.preview and not stdin.isatty():
+            print("Recreating tmux sessions requires interactive approval.", file=stderr)
+            return EXIT_REFUSED
+        try:
+            panes = load_tmux_layout(Path(args.file))
+            plan = plan_tmux_recreate(args.socket, panes)
+            if not plan.argvs:
+                print("No new tmux sessions to recreate.", file=stdout)
+                for reason in plan.skipped:
+                    print(f"  skipped: {terminal_text(reason)}", file=stdout)
+                return EXIT_OK
+            print(f"Planned tmux actions ({len(plan.argvs)}):", file=stdout)
+            for argv in plan.argvs:
+                print("  " + " ".join(terminal_text(part) for part in argv), file=stdout)
+            for reason in plan.skipped:
+                print(f"  skipped: {terminal_text(reason)}", file=stdout)
+            if args.preview:
+                return EXIT_OK
+            print("Create these tmux session(s) as plain shells? [y/N] ", end="", file=stdout, flush=True)
+            if stdin.readline().strip().casefold() not in {"y", "yes"}:
+                return EXIT_REFUSED
+            created = recreate_tmux_sessions(args.socket, panes)
+        except KeyboardInterrupt:
+            return EXIT_REFUSED
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"error: {terminal_text(str(exc))}", file=stderr)
+            return EXIT_FAILURE
+        print(f"Executed {created} tmux creation command(s).", file=stdout)
+        return EXIT_OK
     if args.command in {"remember-t3-thread", "forget-t3-thread", "t3-threads"}:
         from termrecall.lifecycle_fs import ConcurrentLifecycleChange, UnsafeLifecyclePath
         from termrecall.t3_bookmarks import (
@@ -1653,6 +1707,22 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         print(stable_installed_path(
             Path(__file__).resolve().parent / "data/launchd/io.github.ayushparkara.termrecall.agents.plist"
         ), file=stdout)
+        return EXIT_OK
+    if args.command == "launchd-plist":
+        from xml.sax.saxutils import escape as xml_escape
+
+        executable = args.executable or shutil.which("termrecall")
+        if (
+            not executable
+            or not os.path.isabs(executable)
+            or any(ord(char) < 32 or ord(char) == 127 for char in executable)
+        ):
+            print("error: provide an absolute path to termrecall via --executable", file=stderr)
+            return EXIT_FAILURE
+        template = (
+            Path(__file__).resolve().parent / "data/launchd/io.github.ayushparkara.termrecall.agents.plist"
+        ).read_text(encoding="utf-8")
+        stdout.write(template.replace("__TERMRECALL_BIN__", xml_escape(executable)))
         return EXIT_OK
     if args.command == "omp-extension-path":
         from termrecall.omp_capture import extension_path
