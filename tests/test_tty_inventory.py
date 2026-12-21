@@ -158,9 +158,17 @@ class TTYInventoryTests(unittest.TestCase):
             os.waitpid(pid, 0)
 
     def test_live_entry_point_rejects_other_platforms(self):
-        with patch('termrecall.tty_inventory.sys.platform', 'darwin'):
+        with patch('termrecall.tty_inventory.sys.platform', 'freebsd'):
             with self.assertRaises(NotImplementedError):
                 live_tty_sessions()
+
+    def test_live_entry_point_dispatches_to_darwin(self):
+        expected = (TTYSession(100, (16 << 24) | 7, 100, (TTYForegroundMember(100, 5000, 'zsh'),)),)
+        with patch('termrecall.tty_inventory.sys.platform', 'darwin'), patch(
+            'termrecall.tty_inventory.darwin_tty_sessions', return_value=expected,
+        ) as darwin_scan:
+            self.assertEqual(live_tty_sessions(), expected)
+        darwin_scan.assert_called_once_with()
 
     def test_cli_distinguishes_unconfirmed_from_visible_foreground(self):
         from termrecall.cli import run

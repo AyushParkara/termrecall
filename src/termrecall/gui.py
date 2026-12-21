@@ -78,8 +78,9 @@ def run_gui(workspace_first: bool = False, *, live_first: bool = False,
 
 
 def _tty_device_label(tty):
-    device = tty & 0xFFFFFFFF  # /proc reports a signed 32-bit device number.
-    return f"{os.major(device)}:{os.minor(device)}"
+    from termrecall.tty_inventory import tty_device_label
+
+    return tty_device_label(tty)
 
 
 def _previous_rows(snapshot):
@@ -138,7 +139,7 @@ class Picker:
         for button, description in (
             (self.history_source, "Reopen conversations from local coding agent history"),
             (self.live_source, "See detected open Bash tabs without restoring anything"),
-            (self.tty_source, "Read-only Linux controlling TTYs; not terminal tabs or recovery items"),
+            (self.tty_source, "Read-only controlling TTYs; not terminal tabs or recovery items"),
             (self.previous_source, "Inspect the last automatically observed agents and controlling TTYs from an earlier boot"),
             (self.capture_source, "Recover captured terminal tabs and their working directories"),
         ):

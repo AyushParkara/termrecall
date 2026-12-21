@@ -12,7 +12,7 @@ function report(path, frame) {
             socket.destroy();
             resolve(accepted);
         }
-        const deadline = setTimeout(() => finish(false), 150);
+        const deadline = setTimeout(() => finish(false), 500);
         socket.setEncoding("utf8");
         socket.on("connect", () => socket.write(JSON.stringify(frame) + "\n"));
         socket.on("error", () => finish(false));
@@ -50,7 +50,7 @@ export default function termRecall(omp) {
         };
         async function send() {
             // The shell bridge may still be delivering its pre-exec event.
-            for (const backoff of [0, 40, 120]) {
+            for (const backoff of [0, 40, 120, 300, 600, 1000]) {
                 if (backoff) await delay(backoff);
                 if (current !== revision || await report(path, frame)) return;
             }

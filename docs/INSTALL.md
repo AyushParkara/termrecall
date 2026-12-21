@@ -2,9 +2,9 @@
 
 ## Requirements
 
-- Linux with a supported terminal emulator for opening recovered sessions
+- Linux (full capture service and desktop chooser) or macOS (live TTY/agent inventory, durable observations, and saved-history CLI)
 - Bash and Python 3.12 or newer with `venv`
-- A C11 compiler (`cc`) for the native helpers
+- A C11 compiler (`cc`; on macOS, the Apple Command Line Tools / `xcrun --sdk macosx clang`) for the native helpers
 - `uv` and a locally available `setuptools>=77` build dependency
 
 Use `--commands-only` for saved-history browsing and manual restore on
@@ -12,7 +12,13 @@ compatible Linux distributions. The capture service and automatic login
 chooser require Cinnamon. Linux Mint 22.3 Cinnamon with GNOME Terminal is
 the end-to-end acceptance environment. Other Linux distributions and
 desktop combinations have varying terminal and toolkit availability.
-macOS and Windows are outside this release's support.
+On macOS, `termrecall ttys`, `termrecall agents`, `termrecall agents --save`,
+`termrecall agents --collect`, `termrecall agents --watch`,
+`termrecall agents --previous-boot`, and `termrecall launchd-plist-path`
+are supported via the bundled `termrecall-darwin-process` helper.
+The background capture service, launchd auto-registration, and native macOS
+GUI packaging remain separate follow-up milestones. Windows is outside this
+release's support.
 
 ## Commands only from PyPI
 

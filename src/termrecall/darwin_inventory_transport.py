@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Private, opt-in transport for an explicitly supplied inventory test helper.
+"""Transport for the Darwin process inventory helper.
 
-Nothing discovers or dispatches to this helper automatically. Collection uses a
-single wall-clock deadline, including process exit after pipe EOF. On failure the
-private process group is killed and the direct child is given at most one extra
-second to reap; no collected prefix is returned. Process creation itself is an
-OS call and cannot be interrupted by this synchronous transport.
+Supports both an explicitly supplied test helper path and the bundled
+``termrecall/libexec/termrecall-darwin-process`` binary built on macOS.
+Collection uses a single wall-clock deadline, including process exit after
+pipe EOF. On failure the private process group is killed and the direct child
+is given at most one extra second to reap; no collected prefix is returned.
+Process creation itself is an OS call and cannot be interrupted by this
+synchronous transport.
 """
 
 import math
@@ -13,6 +15,7 @@ import os
 from pathlib import Path
 import selectors
 import signal
+import stat
 import subprocess
 import time
 
@@ -32,6 +35,31 @@ _REAP_TIMEOUT = 1.0
 
 class _DarwinInventoryTransportError(RuntimeError):
     """The whole collection failed; no partial inventory is available."""
+
+
+DarwinInventoryTransportError = _DarwinInventoryTransportError
+_HELPER_NAME = 'termrecall-darwin-process'
+
+
+def resolve_darwin_helper_path(package_dir: Path | None = None) -> Path:
+    """Locate and validate the bundled Darwin inventory helper executable."""
+    root = Path(__file__).resolve().parent if package_dir is None else Path(package_dir)
+    helper = root / 'libexec' / _HELPER_NAME
+    if not helper.is_absolute():
+        raise DarwinInventoryTransportError('Darwin inventory helper path must be absolute')
+    try:
+        metadata = helper.lstat()
+    except OSError as error:
+        raise DarwinInventoryTransportError(
+            f'Darwin inventory helper is unavailable at {helper}; reinstall the macOS package'
+        ) from error
+    if not stat.S_ISREG(metadata.st_mode):
+        raise DarwinInventoryTransportError('Darwin inventory helper is not a regular file')
+    if metadata.st_mode & 0o002:
+        raise DarwinInventoryTransportError('Darwin inventory helper must not be world-writable')
+    if not os.access(helper, os.X_OK):
+        raise DarwinInventoryTransportError('Darwin inventory helper is not executable')
+    return helper
 
 
 def _remaining(deadline: float) -> float:

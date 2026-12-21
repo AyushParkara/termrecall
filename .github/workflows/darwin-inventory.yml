@@ -1,4 +1,4 @@
-name: Qualify private Darwin process inventory
+name: Qualify macOS build and public inventory
 
 on:
   pull_request:
@@ -53,3 +53,57 @@ jobs:
           xcrun --sdk macosx clang -std=c11 -Wall -Wextra -Werror -O2 \
             native/termrecall-darwin-process.c -lproc -o "$TERMRECALL_DARWIN_TEST_HELPER"
           python -m unittest discover -s tests -p 'test_darwin*.py' -v
+      - name: Build macOS wheel, install offline, and verify public CLI
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          dist_dir=$(mktemp -d "$RUNNER_TEMP/darwin-dist.XXXXXXXX")
+          build_env=$(mktemp -d "$RUNNER_TEMP/darwin-build-env.XXXXXXXX")
+          check_env=$(mktemp -d "$RUNNER_TEMP/darwin-check-env.XXXXXXXX")
+          state_home=$(mktemp -d "$RUNNER_TEMP/darwin-state.XXXXXXXX")
+          python -m venv "$build_env"
+          "$build_env/bin/python" -m pip install 'build>=1,<2' 'twine>=6,<7'
+          "$build_env/bin/python" -m build --outdir "$dist_dir"
+          "$build_env/bin/python" -m twine check --strict "$dist_dir"/*.whl "$dist_dir"/*.tar.gz
+          python -m venv "$check_env"
+          "$check_env/bin/python" -m pip install --no-index --no-deps "$dist_dir"/*.whl
+          "$check_env/bin/python" - <<'PY'
+          import os
+          from importlib.resources import files
+
+          package = files('termrecall')
+          for name in ('termrecall-nonblock', 'termrecall-darwin-process'):
+              helper = package.joinpath('libexec', name)
+              assert helper.is_file() and os.access(helper, os.X_OK), f'missing executable {name}'
+          plist = package.joinpath('data', 'launchd', 'io.github.ayushparkara.termrecall.agents.plist')
+          assert plist.is_file(), 'missing launchd plist template'
+          PY
+          "$check_env/bin/termrecall" --help
+          "$check_env/bin/termrecall" launchd-plist-path
+          "$check_env/bin/termrecall" ttys
+          "$check_env/bin/termrecall" agents
+          XDG_STATE_HOME="$state_home" "$check_env/bin/termrecall" agents --collect
+          test -s "$state_home/termrecall/agents-current-boot.json"
+          XDG_STATE_HOME="$state_home" "$check_env/bin/termrecall" agents --previous-boot | grep -Fx 'No automatic observation from an earlier boot.'
+          "$check_env/bin/python" - <<'PY'
+          import asyncio, os, socket
+          from tempfile import TemporaryDirectory
+          from pathlib import Path
+          from termrecall.paths import read_boot_id, resolve_paths
+          from termrecall.server import get_peer_credentials
+
+          boot = read_boot_id()
+          assert len(boot) == 36 and boot.count('-') == 4, boot
+          paths = resolve_paths({}, os.getuid(), Path.home())
+          assert paths.runtime_dir.is_absolute(), paths
+          a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+          try:
+              creds = get_peer_credentials(a)
+              assert creds.uid == os.getuid() and creds.gid == os.getgid() and creds.pid == os.getpid(), creds
+          finally:
+              a.close()
+              b.close()
+          print('Darwin boot_id, paths, and peer credentials verified:', boot, creds)
+          PY

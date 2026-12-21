@@ -92,10 +92,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     commands.add_parser("status", help="show live detection, capture service, and durability status")
     commands.add_parser("live", help="list detected open Bash tabs (read-only, no service needed)")
-    commands.add_parser("ttys", help="list controlling TTY sessions and visible foreground members (Linux)")
-    agents = commands.add_parser("agents", help="inspect coding-agent processes and saved TTY observations (Linux)")
+    commands.add_parser("ttys", help="list controlling TTY sessions and visible foreground members (Linux, macOS)")
+    agents = commands.add_parser("agents", help="inspect coding-agent processes and saved TTY observations (Linux, macOS)")
     agents.add_argument("--process-name", action="append", metavar="NAME",
-                        help="also observe this exact Linux process name (repeatable for live or --save)")
+                        help="also observe this exact process name (repeatable for live or --save)")
     observation = agents.add_mutually_exclusive_group()
     observation.add_argument("--save", action="store_true", help="save the current agent observation locally")
     observation.add_argument("--last", action="store_true", help="read the last explicitly saved agent observation")
@@ -107,6 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("pi-extension-path", help="print the installed Pi capture extension path")
     commands.add_parser("omp-extension-path", help="print the installed Oh My Pi capture extension path")
     commands.add_parser("zsh-hook-path", help="print the installed Zsh capture hook path")
+    commands.add_parser("launchd-plist-path", help="print the installed macOS launchd agent plist template path")
     commands.add_parser("kitty-watcher-path", help="print the installed Kitty layout watcher path")
     commands.add_parser("gtk-layout-path", help="print the installed GTK 3 terminal layout module path")
     commands.add_parser("codex-hook-command", help="print the command for the optional Codex SessionStart hook")
@@ -431,9 +432,10 @@ def _live(stdout: TextIO, stderr: TextIO, *, list_tabs: bool = False) -> int:
 
 
 def _print_tty_rows(sessions: tuple[TTYSession, ...], stdout: TextIO) -> None:
+    from termrecall.tty_inventory import tty_device_label
+
     for session in sessions:
-        device = session.tty & 0xFFFFFFFF  # Linux /proc exposes a signed device number.
-        tty = f"{os.major(device)}:{os.minor(device)}"
+        tty = tty_device_label(session.tty)
         if session.foreground_pgid is None:
             foreground = "foreground unconfirmed"
         else:
@@ -1644,6 +1646,13 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         from termrecall.lifecycle_integrations import stable_installed_path
 
         print(stable_installed_path(Path(__file__).resolve().parent / "data/zsh/termrecall.zsh"), file=stdout)
+        return EXIT_OK
+    if args.command == "launchd-plist-path":
+        from termrecall.lifecycle_integrations import stable_installed_path
+
+        print(stable_installed_path(
+            Path(__file__).resolve().parent / "data/launchd/io.github.ayushparkara.termrecall.agents.plist"
+        ), file=stdout)
         return EXIT_OK
     if args.command == "omp-extension-path":
         from termrecall.omp_capture import extension_path

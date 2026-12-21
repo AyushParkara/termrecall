@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read-only Linux agent inventory. Observations never authorize a restore."""
+"""Read-only agent inventory on Linux and macOS. Observations never authorize a restore."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -20,6 +20,12 @@ _MAX_PROCESS_NAMES_CONFIG_BYTES = 4096
 _PROCESS_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,14}')
 _TERMINALS = frozenset({'kitty', 'yakuake', 'konsole', 'gnome-terminal-server',
                         'xfce4-terminal', 'ghostty', 'alacritty', 'wezterm-gui', 'xterm'})
+_DARWIN_TERMINALS = frozenset({'kitty', 'alacritty', 'wezterm-gui', 'ghostty', 'iTerm2', 'Terminal', 'xterm'})
+_DARWIN_HOSTS = {
+    't3code': 'T3 Code',
+    'T3 Code': 'T3 Code',
+    'T3 Code (Beta)': 'T3 Code',
+}
 # Recognizers provide ancestry evidence only; they do not prove who owns a session.
 _HOST_EXECUTABLES = {
     Path('/opt/T3 Code/t3code'): 'T3 Code',
@@ -161,9 +167,88 @@ def linux_agent_instances(
     return tuple(sorted(rows, key=lambda row: row.pid))
 
 
+def darwin_agent_instances(
+    helper_path: str | Path | None = None, *, extra_process_names: Iterable[str] = (),
+    timeout: float | None = None,
+) -> tuple[AgentInstance, ...]:
+    """Find same-user processes on macOS by exact process name from the Darwin helper.
+
+    Ancestry uses helper-reported process names only (no executable paths or
+    argv are read), so host and terminal labels remain unverified observations.
+    """
+    from termrecall.darwin_inventory_transport import (
+        _DEFAULT_TIMEOUT, _read_boot_id, _scan_processes, resolve_darwin_helper_path,
+    )
+
+    names = _agent_names(extra_process_names)
+    path = resolve_darwin_helper_path() if helper_path is None else helper_path
+    effective_timeout = _DEFAULT_TIMEOUT if timeout is None else timeout
+    try:
+        boot_id = _read_boot_id(path, timeout=effective_timeout)
+        first = {row.pid: row for row in _scan_processes(path, timeout=effective_timeout)}
+        second = {row.pid: row for row in _scan_processes(path, timeout=effective_timeout)}
+        if _read_boot_id(path, timeout=effective_timeout) != boot_id:
+            raise OSError('boot identity changed during Darwin agent inventory')
+    except RuntimeError as error:
+        raise OSError(str(error)) from error
+
+    def darwin_origin(pid: int, row: object) -> OriginEvidence:
+        terminal = host = None
+        complete = False
+        seen = {pid}
+        current = row
+        for _ in range(48):
+            parent = current.parent
+            if parent <= 1:
+                complete = parent == 1
+                break
+            if parent in seen:
+                break
+            prev_row = first.get(parent)
+            curr_row = second.get(parent)
+            if prev_row is None or curr_row is None:
+                break
+            if (prev_row.start_us, prev_row.parent, prev_row.name) != (
+                curr_row.start_us, curr_row.parent, curr_row.name,
+            ):
+                return OriginEvidence()
+            if curr_row.start_us > current.start_us:
+                break
+            seen.add(parent)
+            if terminal is None and curr_row.name in _DARWIN_TERMINALS:
+                terminal = curr_row.name
+            if host is None:
+                host = _DARWIN_HOSTS.get(curr_row.name)
+            current = curr_row
+        return OriginEvidence(host, terminal, complete)
+
+    rows = []
+    for pid in sorted(second):
+        prev_row = first.get(pid)
+        curr_row = second[pid]
+        if prev_row is None or curr_row.name not in names:
+            continue
+        if (prev_row.name, prev_row.start_us, prev_row.parent, prev_row.pgid, prev_row.sid, prev_row.tty) != (
+            curr_row.name, curr_row.start_us, curr_row.parent, curr_row.pgid, curr_row.sid, curr_row.tty,
+        ):
+            continue
+        evidence = darwin_origin(pid, curr_row)
+        attachment = TerminalAttachment.NONE
+        if curr_row.tty is not None:
+            if (prev_row.foreground_pgid is not None and prev_row.foreground_pgid == curr_row.foreground_pgid
+                    and curr_row.pgid == curr_row.foreground_pgid):
+                attachment = TerminalAttachment.FOREGROUND
+            else:
+                attachment = TerminalAttachment.OTHER
+        rows.append(AgentInstance(pid, curr_row.start_us, curr_row.name, evidence, attachment))
+    return tuple(rows)
+
+
 def live_agent_instances(*, extra_process_names: Iterable[str] = ()) -> tuple[AgentInstance, ...]:
-    if sys.platform != 'linux':
-        raise NotImplementedError('agent process inventory currently requires Linux')
+    if sys.platform not in {'linux', 'darwin'}:
+        raise NotImplementedError('agent process inventory requires Linux or macOS')
     explicit = _agent_names(extra_process_names) - _AGENTS
     names = sorted(explicit.union(_configured_process_names()) - _AGENTS)
+    if sys.platform == 'darwin':
+        return darwin_agent_instances(extra_process_names=names)
     return linux_agent_instances(os.getuid(), extra_process_names=names)

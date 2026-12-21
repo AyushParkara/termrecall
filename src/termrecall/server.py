@@ -108,9 +108,29 @@ class PeerCredentials:
     gid: int
 
 
+_DARWIN_SOL_LOCAL = 0
+_DARWIN_LOCAL_PEERPID = 0x002
+
+
 def get_peer_credentials(sock: socket.socket) -> PeerCredentials:
-    raw_credentials = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-    return PeerCredentials(*struct.unpack("3i", raw_credentials))
+    if sys.platform == "linux":
+        raw_credentials = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        return PeerCredentials(*struct.unpack("3i", raw_credentials))
+    if sys.platform == "darwin":
+        import ctypes
+        import ctypes.util
+
+        raw_pid = sock.getsockopt(_DARWIN_SOL_LOCAL, _DARWIN_LOCAL_PEERPID, struct.calcsize("i"))
+        (pid,) = struct.unpack("i", raw_pid)
+        libc_path = ctypes.util.find_library("c") or "/usr/lib/libSystem.B.dylib"
+        libc = ctypes.CDLL(libc_path, use_errno=True)
+        uid = ctypes.c_uint32()
+        gid = ctypes.c_uint32()
+        if libc.getpeereid(sock.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        return PeerCredentials(pid, uid.value, gid.value)
+    raise NotImplementedError("peer credential lookup requires Linux or macOS")
 
 
 def _error(code: ErrorCode) -> ErrorResponse:
@@ -210,25 +230,38 @@ class TermRecallServer:
             else:
                 raise UnsafeRuntimePath(_STALE_MESSAGE)
 
-            anchored_path = f"/proc/self/fd/{runtime_fd}/{_SOCKET_NAME}"
+            o_path = getattr(os, "O_PATH", None)
+            use_proc_fd = sys.platform == "linux" and o_path is not None
+            anchored_path = f"/proc/self/fd/{runtime_fd}/{_SOCKET_NAME}" if use_proc_fd else str(self.socket_path)
             bound_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             bound_socket.setblocking(False)
             bound_socket.bind(anchored_path)
             created = os.stat(_SOCKET_NAME, dir_fd=runtime_fd, follow_symlinks=False)
             created_identity = (created.st_dev, created.st_ino)
-            socket_fd = os.open(
-                _SOCKET_NAME,
-                os.O_PATH | os.O_NOFOLLOW,
-                dir_fd=runtime_fd,
-            )
-            metadata = os.fstat(socket_fd)
-            if (metadata.st_dev, metadata.st_ino) != created_identity:
-                raise UnsafeRuntimePath("service.sock changed during creation")
-            if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != self.service_uid:
-                raise UnsafeRuntimePath("created service.sock failed safety checks")
-            os.chmod(f"/proc/self/fd/{socket_fd}", 0o600)
-            if stat.S_IMODE(os.fstat(socket_fd).st_mode) != 0o600:
-                raise UnsafeRuntimePath("created service.sock has unsafe permissions")
+            if use_proc_fd:
+                socket_fd = os.open(
+                    _SOCKET_NAME,
+                    o_path | os.O_NOFOLLOW,
+                    dir_fd=runtime_fd,
+                )
+                metadata = os.fstat(socket_fd)
+                if (metadata.st_dev, metadata.st_ino) != created_identity:
+                    raise UnsafeRuntimePath("service.sock changed during creation")
+                if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != self.service_uid:
+                    raise UnsafeRuntimePath("created service.sock failed safety checks")
+                os.chmod(f"/proc/self/fd/{socket_fd}", 0o600)
+                if stat.S_IMODE(os.fstat(socket_fd).st_mode) != 0o600:
+                    raise UnsafeRuntimePath("created service.sock has unsafe permissions")
+            else:
+                if not stat.S_ISSOCK(created.st_mode) or created.st_uid != self.service_uid:
+                    raise UnsafeRuntimePath("created service.sock failed safety checks")
+                os.chmod(anchored_path, 0o600)
+                socket_fd = None
+                after_chmod = os.stat(_SOCKET_NAME, dir_fd=runtime_fd, follow_symlinks=False)
+                if (after_chmod.st_dev, after_chmod.st_ino) != created_identity:
+                    raise UnsafeRuntimePath("service.sock changed during creation")
+                if stat.S_IMODE(after_chmod.st_mode) != 0o600:
+                    raise UnsafeRuntimePath("created service.sock has unsafe permissions")
             current = os.stat(_SOCKET_NAME, dir_fd=runtime_fd, follow_symlinks=False)
             if (current.st_dev, current.st_ino) != created_identity:
                 raise UnsafeRuntimePath("service.sock changed during creation")

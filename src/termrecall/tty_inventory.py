@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read-only Linux controlling-TTY observations, not shell or ownership claims."""
+"""Read-only controlling-TTY observations on Linux and macOS.
+
+On Linux, ``tty`` is the raw signed 32-bit ``tty_nr`` from ``/proc`` and
+``start_time`` is kernel start ticks. On macOS, ``tty`` encodes the Darwin
+``(major, minor)`` pair via ``(major << 24) | minor`` (matching Darwin's
+``os.makedev``) and ``start_time`` is Unix-epoch microseconds.
+Observations are not shell or terminal-ownership claims.
+"""
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -8,6 +15,21 @@ from pathlib import Path
 import sys
 
 from termrecall.process_inventory import LinuxProcessProvider, ProcessSample, display_process_name
+
+
+def _encode_darwin_device(major: int, minor: int) -> int:
+    raw = (major << 24) | minor
+    if raw >= 1 << 31:
+        raw -= 1 << 32
+    return raw
+
+
+def tty_device_label(tty: int) -> str:
+    """Format an encoded controlling-TTY device number as ``major:minor``."""
+    device = tty & 0xFFFFFFFF
+    if sys.platform == 'darwin':
+        return f'{(device >> 24) & 0xFF}:{device & 0xFFFFFF}'
+    return f'{os.major(device)}:{os.minor(device)}'
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,8 +105,37 @@ def linux_tty_sessions(uid: int, proc: Path = Path('/proc')) -> tuple[TTYSession
     return tuple(rows)
 
 
+def darwin_tty_sessions(
+    helper_path: str | Path | None = None, *, timeout: float | None = None,
+) -> tuple[TTYSession, ...]:
+    """Scan the current user's controlling TTYs on macOS using the Darwin helper."""
+    from termrecall.darwin_inventory_transport import _DEFAULT_TIMEOUT, resolve_darwin_helper_path
+    from termrecall.darwin_tty_inventory import _collect_darwin_tty_inventory
+
+    path = resolve_darwin_helper_path() if helper_path is None else helper_path
+    effective_timeout = _DEFAULT_TIMEOUT if timeout is None else timeout
+    try:
+        inventory = _collect_darwin_tty_inventory(path, timeout=effective_timeout)
+    except RuntimeError as error:
+        raise OSError(str(error)) from error
+    return tuple(
+        TTYSession(
+            session.session_id,
+            _encode_darwin_device(*session.device),
+            session.foreground_pgid,
+            tuple(
+                TTYForegroundMember(member.pid, member.start_us, member.name)
+                for member in session.foreground_members
+            ),
+        )
+        for session in inventory.sessions
+    )
+
+
 def live_tty_sessions() -> tuple[TTYSession, ...]:
-    """Scan the current user's controlling TTYs on Linux."""
-    if sys.platform != 'linux':
-        raise NotImplementedError('TTY session inventory currently requires Linux')
-    return linux_tty_sessions(os.getuid())
+    """Scan the current user's controlling TTYs on Linux or macOS."""
+    if sys.platform == 'linux':
+        return linux_tty_sessions(os.getuid())
+    if sys.platform == 'darwin':
+        return darwin_tty_sessions()
+    raise NotImplementedError('TTY session inventory requires Linux or macOS')
