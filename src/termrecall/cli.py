@@ -440,6 +440,37 @@ def _live(stdout: TextIO, stderr: TextIO, *, list_tabs: bool = False) -> int:
     return EXIT_OK
 
 
+def _print_ownership(args: argparse.Namespace, snapshot: object, stdout: TextIO) -> None:
+    """Show ownership classification. Display only; it never authorizes a launch."""
+    from termrecall.ownership import classify_recorded, live_ownership
+    from termrecall.paths import read_boot_id
+
+    if args.previous_boot or args.last or args.save:
+        try:
+            current_boot: str | None = read_boot_id()
+        except (OSError, ValueError, NotImplementedError):
+            current_boot = None
+        rows = tuple(
+            classify_recorded(row, recorded_boot_id=getattr(snapshot, "boot_id", None),
+                              current_boot_id=current_boot)
+            for row in getattr(snapshot, "rows", ())
+        )
+        heading = "Ownership of the recorded observation (not live; never authorizes a launch)"
+    else:
+        try:
+            rows = live_ownership(extra_process_names=args.process_name or ())
+        except (OSError, NotImplementedError, ValueError) as exc:
+            print(f"Ownership classification unavailable: {exc}", file=stdout)
+            return
+        heading = "Ownership classification from an independent read-only scan (never authorizes a launch)"
+    print(f"{heading}: {len(rows)}", file=stdout)
+    for row in rows:
+        print(f"  {row.describe()}", file=stdout)
+        print(f"    reason: {row.reason}", file=stdout)
+        for line in row.evidence:
+            print(f"    · {line}", file=stdout)
+
+
 def _print_tty_rows(sessions: tuple[TTYSession, ...], stdout: TextIO) -> None:
     from termrecall.tty_inventory import tty_device_label
 
@@ -1637,6 +1668,7 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
             print("--watch interval must be between 5 and 3600 seconds", file=stderr)
             return EXIT_REFUSED
         options = {"extra_process_names": args.process_name} if args.process_name else {}
+        snapshot = None
         try:
             if args.collect:
                 collect_observation()
@@ -1677,6 +1709,7 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         print(f"{label}: {len(instances)} (not resumable sessions)", file=stdout)
         for instance in instances:
             print(f"  {instance.tool} · PID {instance.pid} · {instance.origin.label} · {instance.attachment}", file=stdout)
+        _print_ownership(args, snapshot, stdout)
         if args.previous_boot:
             if snapshot.tty_rows is None:
                 print("Controlling TTY sessions were not recorded in this observation.", file=stdout)
