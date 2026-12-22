@@ -160,6 +160,17 @@ def build_parser() -> argparse.ArgumentParser:
     t3_forget = commands.add_parser("forget-t3-thread", help="remove a locally saved T3 Code thread link")
     t3_forget.add_argument("url", help="exact saved T3 Code thread URL")
     commands.add_parser("t3-threads", help="list locally saved T3 Code thread links")
+    t3_bindings = commands.add_parser(
+        "t3-bindings", help="show verified T3 thread bindings and the refusals recorded for observed agents")
+    t3_bindings.add_argument("--json", action="store_true", help="print the stored bindings and refusals as JSON")
+    t3_bind = commands.add_parser(
+        "t3-bind", help="bind observed agent processes to provider-verified T3 threads (data only)")
+    t3_bind.add_argument("--dry-run", action="store_true", help="show the decisions without writing the bindings file")
+    t3_bind.add_argument("--json", action="store_true", help="print the decisions as JSON")
+    t3_unbind = commands.add_parser(
+        "t3-unbind", help="release the stored bindings for one exact T3 Code thread link")
+    t3_unbind.add_argument("url", help="URL copied using T3 Code’s Copy thread link action")
+    t3_unbind.add_argument("--dry-run", action="store_true", help="show what would be released without writing")
     tmux = commands.add_parser("attach-tmux", help="review and attach to one surviving tmux session")
     tmux.add_argument("--socket", required=True, help="absolute path to the existing tmux socket")
     tmux.add_argument("--session", required=True, help="exact tmux session ID, such as '$1'")
@@ -378,6 +389,148 @@ def _open_t3_thread(url: str, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> 
         pass
     print("Could not hand the reviewed thread link to the browser.", file=stderr)
     return EXIT_FAILURE
+
+
+def _t3_binding_row(binding) -> dict:
+    return {
+        "boot_id": binding.instance.boot_id,
+        "pid": binding.instance.pid,
+        "start_time": binding.instance.start_time,
+        "tool": binding.tool,
+        "environment_id": binding.reference.environment_id,
+        "thread_id": binding.reference.thread_id,
+        "url": binding.reference.url,
+        "bound_at": binding.bound_at.isoformat(),
+    }
+
+
+def _t3_refusal_row(refusal) -> dict:
+    return {
+        "boot_id": refusal.instance.boot_id,
+        "pid": refusal.instance.pid,
+        "start_time": refusal.instance.start_time,
+        "tool": refusal.tool,
+        "reason": refusal.reason.value,
+        "detail": refusal.detail,
+        "recorded_at": refusal.recorded_at.isoformat(),
+    }
+
+
+def _t3_bindings(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    """Inspect, apply, or explicitly release verified T3 thread bindings.
+
+    Data only: nothing here opens a browser, launches a process, or changes
+    what ``open-t3-thread`` does.
+    """
+    from datetime import datetime, timezone
+
+    from termrecall.lifecycle_fs import UnsafeLifecyclePath
+    from termrecall.t3_binding import (
+        BindingStateError, T3Binding, T3Refusal, bind_observation, binding_path,
+        load_binding_state, release_thread_binding,
+    )
+    from termrecall.t3_reference import parse_t3_thread_link
+
+    path = binding_path()
+
+    if args.command == "t3-bindings":
+        try:
+            state = load_binding_state(path)
+        except (BindingStateError, OSError, UnsafeLifecyclePath) as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_FAILURE
+        if args.json:
+            print(json.dumps({
+                "bindings": [_t3_binding_row(binding) for binding in state.bindings],
+                "refusals": [_t3_refusal_row(refusal) for refusal in state.refusals],
+            }), file=stdout)
+            return EXIT_OK
+        if not state.bindings and not state.refusals:
+            print("No verified T3 thread bindings recorded.", file=stdout)
+        for binding in state.bindings:
+            print(
+                f"bound   pid {binding.instance.pid} ({binding.tool}) · {binding.reference.url} "
+                f"· since {binding.bound_at.isoformat()}",
+                file=stdout,
+            )
+        for refusal in state.refusals:
+            print(
+                f"refused pid {refusal.instance.pid} ({refusal.tool}) · {refusal.reason.value} · {refusal.detail}",
+                file=stdout,
+            )
+        return EXIT_OK
+
+    if args.command == "t3-unbind":
+        try:
+            reference = parse_t3_thread_link(args.url)
+            released = release_thread_binding(path, reference, dry_run=args.dry_run)
+        except (BindingStateError, OSError, ValueError, UnsafeLifecyclePath) as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_FAILURE
+        if not released:
+            print("No stored binding matches that T3 thread.", file=stdout)
+            return EXIT_OK
+        verb = "Would release" if args.dry_run else "Released"
+        print(f"{verb} {len(released)} stored binding(s) for {reference.url}", file=stdout)
+        for binding in released:
+            print(f"  pid {binding.instance.pid} ({binding.tool})", file=stdout)
+        return EXIT_OK
+
+    from termrecall.agent_inventory import live_agent_instances
+    from termrecall.agent_snapshot import AgentSnapshot
+    from termrecall.paths import read_boot_id
+
+    try:
+        observation = AgentSnapshot(read_boot_id(), datetime.now(timezone.utc), live_agent_instances())
+    except (OSError, NotImplementedError, ValueError) as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_FAILURE
+    result = bind_observation(observation, dry_run=args.dry_run)
+
+    if args.json:
+        print(json.dumps({
+            "persisted": result.persisted,
+            "dry_run": result.dry_run,
+            "error": result.error,
+            "decisions": [
+                {"outcome": "bound", **_t3_binding_row(decision)} if isinstance(decision, T3Binding)
+                else {"outcome": "refused", **_t3_refusal_row(decision)}
+                for decision in result.decisions
+            ],
+            "bindings": [_t3_binding_row(binding) for binding in result.bindings],
+            "refusals": [_t3_refusal_row(refusal) for refusal in result.refusals],
+            "pruned": [_t3_binding_row(binding) for binding in result.pruned],
+            "rejected": [{
+                "index": rejection.index, "tool": rejection.tool,
+                "reason": rejection.reason.value, "detail": rejection.detail,
+            } for rejection in result.rejected],
+        }), file=stdout)
+    else:
+        for decision in result.decisions:
+            if isinstance(decision, T3Binding):
+                print(
+                    f"bound   pid {decision.instance.pid} ({decision.tool}) · {decision.reference.url}",
+                    file=stdout,
+                )
+            elif isinstance(decision, T3Refusal):
+                print(
+                    f"refused pid {decision.instance.pid} ({decision.tool}) · "
+                    f"{decision.reason.value} · {decision.detail}",
+                    file=stdout,
+                )
+        for rejection in result.rejected:
+            print(f"rejected row {rejection.index} ({rejection.tool}) · {rejection.reason.value} · {rejection.detail}",
+                  file=stdout)
+        for binding in result.pruned:
+            print(f"pruned  pid {binding.instance.pid} ({binding.tool}) · {binding.reference.url}", file=stdout)
+        if not result.decisions and not result.rejected:
+            print("No agent processes observed.", file=stdout)
+        if result.dry_run:
+            print("Dry run: no bindings file was written.", file=stdout)
+    if not result.persisted and not result.dry_run:
+        print(f"error: {result.error}", file=stderr)
+        return EXIT_REFUSED
+    return EXIT_OK
 
 
 def _watch_agent_observations(interval: int) -> int:
@@ -1747,6 +1900,8 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
             print(f"error: {exc}", file=stderr)
             return EXIT_FAILURE
         return EXIT_OK
+    if args.command in {"t3-bind", "t3-bindings", "t3-unbind"}:
+        return _t3_bindings(args, stdout, stderr)
     if args.command == "live":
         return _live(stdout, stderr, list_tabs=True)
     if args.command == "ttys":
