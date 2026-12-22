@@ -8,6 +8,8 @@ from pathlib import Path
 from termrecall.protocol import (
     MAX_RESPONSE_BYTES,
     RestoreExecuteRequest,
+    RestoreFallbackExecuteRequest,
+    RestoreFallbackPreviewRequest,
     RestoreOptionsRequest,
     RestoreRetryRequest,
     ServiceRequest,
@@ -36,9 +38,9 @@ class ServiceClient:
                 connection.settimeout(self.timeout)
                 connection.connect(str(self.socket_path))
                 connection.sendall(payload)
-                if isinstance(request, (RestoreExecuteRequest, RestoreRetryRequest)):
+                if isinstance(request, (RestoreExecuteRequest, RestoreFallbackExecuteRequest, RestoreRetryRequest)):
                     connection.settimeout(max(self.timeout, 300.0))
-                elif isinstance(request, (RestoreOptionsRequest, SnapshotRequest)):
+                elif isinstance(request, (RestoreFallbackPreviewRequest, RestoreOptionsRequest, SnapshotRequest)):
                     connection.settimeout(max(self.timeout, 15.0))
                 raw = self._receive_response(connection)
         except (TimeoutError, socket.timeout) as exc:

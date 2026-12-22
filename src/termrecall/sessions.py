@@ -41,6 +41,7 @@ environment mappings); no agent subprocess is invoked.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import os
 import re
@@ -51,7 +52,7 @@ from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
 from threading import Lock
-from typing import Iterable, Iterator, Mapping, Protocol
+from typing import BinaryIO, Iterable, Iterator, Mapping, Protocol
 
 
 _UTC = timezone.utc
@@ -129,6 +130,7 @@ class SessionRecord:
     store: str = ""           # catalog source/profile identity ("default" or path)
     activity_verified: bool = True  # False when no timestamp could be parsed
     unavailable_reason: str = ""
+    provider_argv: tuple[str, ...] = ()  # from an explicitly configured history provider
 
 
 class HomeResolver(Protocol):
@@ -290,17 +292,17 @@ def _pi_session_title(record: Mapping[str, object]) -> str | None:
     return None
 
 
-def _scan_tail(path: Path, *, pi: bool = False) -> tuple[str, str | None]:
+def _scan_tail(path: Path, *, pi: bool = False, stream: BinaryIO | None = None) -> tuple[str, str | None]:
     """Read last activity and, for Pi, any session rename in a bounded tail."""
     try:
-        size = path.stat().st_size
+        size = (os.fstat(stream.fileno()) if stream is not None else path.stat()).st_size
     except OSError:
         return "", None
     window = _TAIL_CHUNK_BYTES
     while True:
         start = max(0, size - window)
         try:
-            with path.open("rb") as handle:
+            with (nullcontext(stream) if stream is not None else path.open("rb")) as handle:
                 handle.seek(start)
                 data = handle.read(size - start)
         except OSError:
@@ -452,7 +454,7 @@ def _record_text(record: Mapping[str, object], payload: Mapping[str, object]) ->
     return text
 
 
-def _scan_head(path: Path, *, pi: bool = False) -> _Head:
+def _scan_head(path: Path, *, pi: bool = False, stream: BinaryIO | None = None) -> _Head:
     """Read identity, preview and creation time from a bounded file prefix."""
     native_id = ""
     header_id = ""
@@ -465,7 +467,7 @@ def _scan_head(path: Path, *, pi: bool = False) -> _Head:
     count = 0
     conversation = False
     try:
-        with path.open("rb") as handle:
+        with (nullcontext(stream) if stream is not None else path.open("rb")) as handle:
             for raw in _iter_head_lines(handle):
                 count += 1
                 raw = raw.strip()
@@ -1270,7 +1272,7 @@ _NON_AGENT_DOTDIRS = {
     ".rustup", ".nvm", ".pyenv", ".rbenv", ".gradle", ".android", ".java",
     ".docker", ".vscode", ".idea", ".git", ".pip", ".conda", ".virtualenvs",
     ".fontconfig", ".pki", ".local/share", ".local/state",
-    ".codex", ".pi", ".hermes", ".opencode", ".claude",
+    ".codex", ".pi", ".omp", ".hermes", ".opencode", ".claude", ".gemini", ".copilot", ".aider",
     # Editors, sandboxes and cloud CLIs that write JSONL logs, not conversations.
     ".vscode-server", ".vscode-oss",
     ".var", ".nix-profile", ".nix-defexpr", ".kube", ".aws", ".azure",
@@ -1350,13 +1352,87 @@ def _discover_generic_sessions(home: Path, known_sources: set[Path]) -> list[Ses
 # Public API
 # ---------------------------------------------------------------------------
 
+def _read_omp_sessions(home: Path, _env: Mapping[str, str] | None = None) -> list[SessionRecord]:
+    from termrecall.lifecycle_fs import UnsafeLifecyclePath
+    from termrecall.model import OmpBinding
+    from termrecall.omp_capture import open_omp_transcript
+
+    root = home / ".omp"
+    stores = [root / "agent" / "sessions"]
+    profiles = root / "profiles"
+    try:
+        if not root.is_symlink() and not profiles.is_symlink():
+            stores.extend(
+                profile / "agent" / "sessions"
+                for profile in profiles.iterdir()
+                if profile.name != "default" and not profile.is_symlink()
+            )
+    except OSError:
+        pass
+    records = []
+    for store in stores:
+        try:
+            paths = sorted(islice(store.glob("*/*.jsonl"), _MAX_FILES_PER_STORE))
+        except OSError:
+            continue
+        for path in paths:
+            try:
+                with open_omp_transcript(path, home) as (profile, header, title_record, stream):
+                    binding = OmpBinding(header.get("id"), str(path))
+                    cwd = header.get("cwd")
+                    if not isinstance(cwd, str) or not cwd.startswith("/") or not cwd.isprintable():
+                        continue
+                    stream.seek(0)
+                    head = _scan_head(path, pi=True, stream=stream)
+                    tail, latest_title = _scan_tail(path, pi=True, stream=stream)
+            except (OSError, UnsafeLifecyclePath, ValueError, RuntimeError, TypeError):
+                continue
+            first_activity = normalize_activity(header.get("timestamp"))
+            last_activity = _latest_activity(tail, head.message_activity) or first_activity
+            title = title_record.get("title", header.get("title"))
+            if not isinstance(title, str):
+                title = latest_title if latest_title is not None else head.title
+            records.append(SessionRecord(
+                tool="omp", session_id=binding.session_id, cwd=cwd, store=profile,
+                source_path=str(path), title=clean_preview(title),
+                summary=head.summary, record_count=head.record_count,
+                first_activity=first_activity, last_activity=last_activity,
+                activity_verified=bool(last_activity),
+            ))
+    return records
+
+
+def _read_copilot_sessions(home: Path, env: Mapping[str, str]) -> list[SessionRecord]:
+    from termrecall.copilot_history import iter_copilot_history
+
+    return list(iter_copilot_history(home, env))
+
+
+def _read_gemini_sessions(home: Path, env: Mapping[str, str]) -> list[SessionRecord]:
+    from termrecall.gemini_history import read_gemini_sessions
+
+    return read_gemini_sessions(home, env)
+
+
 _READERS = {
     "codex": _read_codex_sessions,
+    "copilot": _read_copilot_sessions,
+    "gemini": _read_gemini_sessions,
     "pi": _read_pi_sessions,
+    "omp": _read_omp_sessions,
     "opencode": _read_opencode_sessions,
     "hermes": _read_hermes_sessions,
     "claude": _read_claude_sessions,
 }
+BUILTIN_HISTORY_TOOLS = frozenset(_READERS) | {"aider"}
+
+
+def configured_history(
+    home: Path, env: Mapping[str, str] | None = None, *, tool: str | None = None,
+) -> tuple[list[SessionRecord], dict[str, str]]:
+    from termrecall.history_providers import configured_sessions
+
+    return configured_sessions(home, discovery_env(home, env), set(BUILTIN_HISTORY_TOOLS), tool=tool)
 
 
 def list_sessions(
@@ -1364,12 +1440,12 @@ def list_sessions(
     *,
     home: HomeResolver = _default_home,
     env: Mapping[str, str] | None = None,
+    project: Path | None = None,
 ) -> list[SessionRecord]:
     """Enumerate sessions across all supported tools (or one tool).
 
-    Combines the explicit per-tool readers (codex, pi, opencode, hermes) with
-    a generic discovery pass that auto-detects any other agent tool under the
-    home directory (claude-code, deepseek, gemini-cli, aider, ...).  Identity
+    Combines built-in and configured providers with best-effort discovery
+    of compatible local transcripts. Identity
     is ``(tool, store, session_id)``: the same native ID in two profiles stays
     two rows, and a full ID is never truncated.  No agent subprocess is spawned.
     """
@@ -1399,6 +1475,9 @@ def list_sessions(
             continue
         for record in found:
             add(record)
+    configured, _ = configured_history(home_path, effective_env, tool=tool)
+    for record in configured:
+        add(record)
     # Generic discovery: only run when not filtered to a single known tool, so
     # unknown tools (claude, deepseek, gemini, aider, ...) are auto-detected.
     if tool is None:
@@ -1408,6 +1487,19 @@ def list_sessions(
         except (OSError, ValueError):
             generic = []
         for record in generic:
+            add(record)
+    if tool in (None, "aider"):
+        from termrecall.aider_history import read_aider_histories
+
+        projects = [Path(record.cwd) for record in records if record.cwd]
+        if project is None and effective_env is os.environ:
+            try:
+                project = Path.cwd()
+            except OSError:
+                pass
+        if project is not None:
+            projects.insert(0, project)
+        for record in read_aider_histories(projects, effective_env):
             add(record)
     return records
 
@@ -1426,7 +1518,11 @@ def _list_sessions_cached(home_path: Path) -> list[SessionRecord]:
         roots = tuple(f"{store}={path}" for store, path in pi_session_roots(home_path, discovery_env(home_path, None)))
     except (OSError, ValueError):
         roots = ()
-    cache_key = (str(home_path), mtime, roots)
+    try:
+        project = str(Path.cwd())
+    except OSError:
+        project = ""
+    cache_key = (str(home_path), mtime, roots, project)
     with _SESSION_CACHE_LOCK:
         now = _time.monotonic()
         cached = _SESSION_CACHE.get(cache_key)
@@ -1464,7 +1560,10 @@ def find_sessions_for_cwd(
     """
     home_path = home()
     target = os.path.normpath(cwd)
-    all_records = _list_sessions_cached(home_path) if tool is None else list_sessions(tool=tool, home=home)
+    if tool is None:
+        all_records = _list_sessions_cached(home_path)
+    else:
+        all_records = list_sessions(tool=tool, home=home, project=Path(target))
     matching = [
         r for r in all_records
         if r.cwd and os.path.normpath(r.cwd) == target

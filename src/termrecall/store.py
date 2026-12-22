@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from termrecall.installer_probe import has_private_write_access
+from termrecall.paths import create_private_directory_at
 
 from termrecall.model import (
     SCHEMA_VERSION,
@@ -120,6 +121,11 @@ class SnapshotStore:
         with self._transaction():
             return self._load_recovery_unlocked()
 
+    def read_recovery(self) -> RecoveryRecord | None:
+        """Read persisted recovery without cleanup or file access-time updates."""
+        with self._transaction():
+            return self._load_recovery_unlocked(cleanup=False)
+
     @staticmethod
     def _resolved_shell_name(shell: ShellRecord) -> str:
         identity = shell.identity
@@ -147,16 +153,19 @@ class SnapshotStore:
             shells = tuple(shell for shell in snapshot.shells if not self._shell_is_resolved_unlocked(shell))
             return replace(snapshot, shells=shells)
 
-    def _load_recovery_unlocked(self) -> RecoveryRecord | None:
+    def _load_recovery_unlocked(self, *, cleanup: bool = True) -> RecoveryRecord | None:
         try:
-            payload = self._read_json("recovery.json", maximum=MAX_RECOVERY_BYTES, kind="recovery")
+            payload = self._read_json(
+                "recovery.json", maximum=MAX_RECOVERY_BYTES, kind="recovery", preserve_atime=not cleanup,
+            )
         except FileNotFoundError:
             return None
         try:
             record = self._decode(payload, recovery_from_dict)
-            if self._has_terminal_tombstone(record.workspace_id):
-                os.unlink("recovery.json", dir_fd=self._state_fd)
-                os.fsync(self._state_fd)
+            if self._has_terminal_tombstone(record.workspace_id, preserve_atime=not cleanup):
+                if cleanup:
+                    os.unlink("recovery.json", dir_fd=self._state_fd)
+                    os.fsync(self._state_fd)
                 return None
             return record
         except (TypeError, ValueError) as exc:
@@ -218,12 +227,16 @@ class SnapshotStore:
             kind="recovery",
         )
 
-    def begin_attempt(self, attempt: RestoreAttempt) -> None:
+    def begin_attempt(
+        self, attempt: RestoreAttempt, *, expected_record: RecoveryRecord | None = None,
+    ) -> None:
         """Persist uncertainty before invoking a launcher with external side effects."""
         with self._transaction():
             record = self._load_recovery_unlocked()
             if record is None or record.workspace_id != attempt.workspace_id:
                 raise ValueError("restore attempt workspace does not match recovery workspace")
+            if expected_record is not None and expected_record != record:
+                raise ValueError("recovery record changed before launch staging")
             if any(previous.attempt_id == attempt.attempt_id for previous in record.attempts):
                 raise ValueError("restore attempt ID already exists")
             available = {item.item_id for item in record.items} - set(record.completed_item_ids)
@@ -438,14 +451,7 @@ class SnapshotStore:
                             f"unsafe state directory ancestor {component}: {exc}"
                         ) from exc
                     try:
-                        os.mkdir(component, mode=0o700, dir_fd=parent_fd)
-                        os.chmod(
-                            component,
-                            0o700,
-                            dir_fd=parent_fd,
-                            follow_symlinks=False,
-                        )
-                        next_fd = os.open(component, flags, dir_fd=parent_fd)
+                        next_fd = create_private_directory_at(parent_fd, component)
                     except OSError as create_exc:
                         label = "state directory" if final else f"ancestor {component}"
                         raise UnsafeStatePath(
@@ -582,10 +588,12 @@ class SnapshotStore:
             os.unlink("recovery.json", dir_fd=self._state_fd)
             os.fsync(self._state_fd)
 
-    def _has_terminal_tombstone(self, workspace_id: str) -> bool:
+    def _has_terminal_tombstone(self, workspace_id: str, *, preserve_atime: bool = False) -> bool:
         for name in ("recovery-completion.json", "recovery-discard.json"):
             try:
-                payload = self._read_json(name, maximum=MAX_TOMBSTONE_BYTES, kind="tombstone")
+                payload = self._read_json(
+                    name, maximum=MAX_TOMBSTONE_BYTES, kind="tombstone", preserve_atime=preserve_atime,
+                )
             except FileNotFoundError:
                 continue
             validated = self._validate_tombstone(payload)
@@ -593,8 +601,13 @@ class SnapshotStore:
                 return True
         return False
 
-    def _read_json(self, name: str, *, maximum: int, kind: str) -> Mapping[str, object]:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self._state_fd)
+    def _read_json(
+        self, name: str, *, maximum: int, kind: str, preserve_atime: bool = False,
+    ) -> Mapping[str, object]:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if preserve_atime:
+            flags |= os.O_NOATIME
+        fd = os.open(name, flags, dir_fd=self._state_fd)
         try:
             metadata = os.fstat(fd)
             if not stat.S_ISREG(metadata.st_mode):

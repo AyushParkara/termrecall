@@ -9,6 +9,7 @@ import os
 import shutil
 import socket
 import stat
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,7 @@ from termrecall.protocol import ErrorResponse, StatusRequest, StatusResponse
 _PACKAGE_DIR = Path(__file__).resolve().parent
 BASH_HOOK_PATH = _PACKAGE_DIR / "data" / "bash" / "termrecall.bash"
 NATIVE_HELPER_PATH = _PACKAGE_DIR / "libexec" / "termrecall-nonblock"
+DARWIN_HELPER_PATH = _PACKAGE_DIR / "libexec" / "termrecall-darwin-process"
 CHOOSER_PATH = _PACKAGE_DIR / "data" / "xdg" / "termrecall.desktop"
 _CONFIG_NAME = "config.json"
 _SOCKET_NAME = "service.sock"
@@ -121,8 +123,13 @@ def _socket_metadata(runtime_fd: int) -> os.stat_result:
     return metadata
 
 
-def _probe_refused(runtime_fd: int) -> None:
-    address = f"/proc/self/fd/{runtime_fd}/{_SOCKET_NAME}"
+def _probe_refused(runtime_fd: int, runtime_dir: Path | None = None) -> None:
+    if sys.platform == "linux":
+        address = f"/proc/self/fd/{runtime_fd}/{_SOCKET_NAME}"
+    elif runtime_dir is not None:
+        address = str(runtime_dir / _SOCKET_NAME)
+    else:
+        raise RuntimeError("stale socket cleanup refused: socket path unavailable")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
             probe.settimeout(0.25)
@@ -143,7 +150,7 @@ def _verified_stale_identity(paths: XDGPaths) -> tuple[int, int] | None:
             lock_fd = _acquire_existing_lock(runtime_fd)
             try:
                 metadata = _socket_metadata(runtime_fd)
-                _probe_refused(runtime_fd)
+                _probe_refused(runtime_fd, paths.runtime_dir)
                 return metadata.st_dev, metadata.st_ino
             finally:
                 os.close(lock_fd)
@@ -161,8 +168,8 @@ def cleanup_stale_socket(paths: XDGPaths) -> tuple[int, int]:
         try:
             original = _socket_metadata(runtime_fd)
             identity = (original.st_dev, original.st_ino)
-            _probe_refused(runtime_fd)
-            _probe_refused(runtime_fd)
+            _probe_refused(runtime_fd, paths.runtime_dir)
+            _probe_refused(runtime_fd, paths.runtime_dir)
             current = _socket_metadata(runtime_fd)
             if (current.st_dev, current.st_ino) != identity:
                 raise RuntimeError("stale socket cleanup refused: socket inode changed")
@@ -361,6 +368,8 @@ def run_doctor(paths: XDGPaths, adapter: TerminalAdapter, *, runtime_error: str 
         _file_check("bash hook", BASH_HOOK_PATH),
         _file_check("native helper", NATIVE_HELPER_PATH, executable=True),
     ]
+    if sys.platform == "darwin":
+        diagnostics.append(_file_check("Darwin inventory helper", DARWIN_HELPER_PATH, executable=True))
     if runtime_error is None:
         diagnostics.extend((_directory_check("runtime directory", paths.runtime_dir), _socket_check(paths)))
     else:
@@ -372,8 +381,13 @@ def run_doctor(paths: XDGPaths, adapter: TerminalAdapter, *, runtime_error: str 
     diagnostics.append(_state_check(paths.state_dir))
     try:
         boot_id = read_boot_id()
-    except (OSError, ValueError):
-        diagnostics.append(Diagnostic("boot ID", "error", "current Linux boot ID is unreadable or invalid", "verify /proc/sys/kernel/random/boot_id"))
+    except (OSError, ValueError, NotImplementedError):
+        remedy = (
+            "reinstall the macOS package so termrecall-darwin-process is available"
+            if sys.platform == "darwin"
+            else "verify /proc/sys/kernel/random/boot_id"
+        )
+        diagnostics.append(Diagnostic("boot ID", "error", "current boot ID is unreadable or invalid", remedy))
     else:
         diagnostics.append(Diagnostic("boot ID", "ok", f"current boot ID is readable ({boot_id})"))
 

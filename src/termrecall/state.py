@@ -11,6 +11,7 @@ from types import MappingProxyType
 from termrecall.adapters.registry import SUPPORTED_ADAPTERS
 from termrecall.classifier import _parse_one_simple_command, classify_command
 from termrecall.model import ProcessIdentity, ShellRecord, Snapshot, TerminationKind
+from termrecall.tabmeta import sanitize_profile, sanitize_title
 from termrecall.protocol import CodexSessionRequest, EventRequest, Operation, PiSessionRequest, RegisterRequest
 
 _CAPABILITY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
@@ -112,11 +113,14 @@ def register_shell(
         preserved_sequence,
         None,
         None,
+        shell_kind=request.shell_kind or (existing_shell.shell_kind if same_shell else None),
     )
     if same_shell and existing_shell.termination is None:
         shell = replace(
             shell, command=existing_shell.command, pi_binding=existing_shell.pi_binding,
+            omp_binding=existing_shell.omp_binding,
             placement=existing_shell.placement, codex_binding=existing_shell.codex_binding,
+            title=existing_shell.title, profile=existing_shell.profile,
         )
     capability = capability_factory()
     if any(
@@ -192,11 +196,12 @@ def bind_pi_session(state: EngineState, request: PiSessionRequest) -> EngineStat
     if (shell.termination is not None or command is None or not command.active
             or command.sequence != request.command_sequence):
         raise ValueError("inactive command instance")
-    if _parse_one_simple_command(command.executable or command.display).executable != "pi":
-        raise ValueError("foreground command is not Pi")
-    if shell.pi_binding == request.binding:
+    if request.tool not in {"pi", "omp"} or _parse_one_simple_command(command.executable or command.display).executable != request.tool:
+        raise ValueError("foreground command does not match the reporter")
+    field = "omp_binding" if request.tool == "omp" else "pi_binding"
+    if getattr(shell, field) == request.binding:
         return state
-    updated = replace(shell, pi_binding=request.binding)
+    updated = replace(shell, **{field: request.binding})
     generation = state.dirty_generation + 1
     snapshot = replace(state.snapshot, generation=generation,
                        shells=_replace_or_append_shell(state.snapshot.shells, updated))
@@ -230,27 +235,32 @@ def _reduce_shell(
         if request.command_sequence <= registration.last_command_sequence:
             raise ValueError("command sequence rejected")
         command = classify_command(request.command, request.command_sequence).record
-        return replace(shell, command=command, pi_binding=None, codex_binding=None)
+        return replace(shell, command=command, pi_binding=None, codex_binding=None, omp_binding=None)
 
     if request.operation is Operation.COMMAND_FINISHED:
         if request.command_sequence is None:
             raise ValueError("command finish sequence missing")
         if shell.command is None or shell.command.sequence != request.command_sequence:
             raise ValueError("command sequence rejected")
-        return replace(shell, command=None, pi_binding=None, codex_binding=None)
+        return replace(shell, command=None, pi_binding=None, codex_binding=None, omp_binding=None)
 
     if request.operation is Operation.PROMPT_READY:
         if request.cwd is None:
             raise ValueError("prompt directory missing")
-        return replace(shell, cwd=request.cwd, command=None, pi_binding=None, codex_binding=None)
+        return replace(shell, cwd=request.cwd, command=None, pi_binding=None, codex_binding=None, omp_binding=None)
 
     if request.operation is Operation.CWD_CHANGED:
         if request.cwd is None:
             raise ValueError("working directory missing")
         return replace(shell, cwd=request.cwd)
 
+    if request.operation is Operation.TAB_META:
+        if shell.adapter != "gnome-terminal":
+            raise ValueError("tab metadata requires GNOME Terminal")
+        return replace(shell, title=sanitize_title(request.title), profile=sanitize_profile(request.profile))
+
     if request.operation is Operation.EXPLICIT_EXIT:
-        return replace(shell, termination=TerminationKind.EXPLICIT_EXIT, pi_binding=None, codex_binding=None)
+        return replace(shell, termination=TerminationKind.EXPLICIT_EXIT, pi_binding=None, codex_binding=None, omp_binding=None)
 
     raise ValueError("unsupported lifecycle operation")
 

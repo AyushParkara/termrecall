@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from termrecall.adapters._launch import zsh_launch
 from termrecall.adapters.base import (
     AdapterCapabilities,
     LaunchAction,
@@ -21,12 +22,15 @@ from termrecall.adapters.base import (
 )
 from termrecall.lifecycle_integrations import bash_capture_enabled as _bash_capture_enabled
 from termrecall.model import Outcome, OutcomeKind, RestorationLevel
+from termrecall.tabmeta import sanitize_profile, sanitize_title
 
 _UNAVAILABLE_WARNING = "terminal executable unavailable"
 _SEPARATE_WINDOWS_WARNING = "window targeting unavailable. Opening separate windows."
 _PRINT_ENVIRONMENT = "--print-environment"
 _SERVICE = "GNOME_TERMINAL_SERVICE"
 _SCREEN = "GNOME_TERMINAL_SCREEN"
+
+
 # VTE can fall back when its initial chdir fails after preflight. Check the
 # requested directory again before starting a native resume.
 # The agent runs as a child (not ``exec``), so the tab stays open at a shell in
@@ -42,6 +46,7 @@ Resolver = Callable[[str], str | None]
 @dataclass(frozen=True, slots=True)
 class _GnomeLaunchAction(LaunchAction):
     targets_window: bool
+    environment: tuple[tuple[str, str], ...] = ()
 
 
 class GnomeTerminalAdapter:
@@ -83,7 +88,7 @@ class GnomeTerminalAdapter:
             )
         actions: dict[int, LaunchAction] = {}
         tabs: dict[int, tuple[str, ...]] = {}
-        capture_enabled = any(item.native_argv for item in items) and _bash_capture_enabled()
+        capture_enabled = any(item.native_argv and item.shell_kind != "zsh" for item in items) and _bash_capture_enabled()
         for position, item in enumerate(items):
             command, error = self._preflight(item, capture_enabled)
             if error:
@@ -105,12 +110,19 @@ class GnomeTerminalAdapter:
                 if supports_report:
                     argv.append(_PRINT_ENVIRONMENT)
                 argv.extend(("--tab" if targets_window else "--window", "--working-directory", str(item.cwd)))
+                environment: list[tuple[str, str]] = []
+                if title := sanitize_title(item.title):
+                    argv.append(f"--title={title}")
+                    environment.append(("TERMRECALL_RESTORE_TITLE", title))
+                if profile := sanitize_profile(item.gnome_profile):
+                    argv.append(f"--profile={profile}")
+                    environment.append(("TERMRECALL_RESTORE_PROFILE", profile))
                 if command:
                     argv.extend(("--", *command))
                 actions[position] = _GnomeLaunchAction(
                     (item.item_id,), tuple(argv),
-                    RestorationLevel.RECONSTRUCTED if command else RestorationLevel.PARTIAL,
-                    (_SEPARATE_WINDOWS_WARNING,) if separate else (), targets_window,
+                    RestorationLevel.RECONSTRUCTED if command and (item.native_argv is not None or item.approved_command is not None) else RestorationLevel.PARTIAL,
+                    (_SEPARATE_WINDOWS_WARNING,) if separate else (), targets_window, tuple(environment),
                 )
         if any(item.placement is not None for item in items):
             return (*skipped, *(actions[position] for window in windows for position in window))
@@ -120,6 +132,8 @@ class GnomeTerminalAdapter:
         if not item.cwd.is_absolute() or not item.cwd.is_dir():
             return (), "directory unavailable"
         if item.native_argv is None and item.approved_command is None:
+            if item.shell_kind == "zsh":
+                return zsh_launch(self._which, item, ())
             return (), None
         if item.native_argv is not None:
             command = item.native_argv
@@ -133,6 +147,8 @@ class GnomeTerminalAdapter:
         executable = str(item.cwd / command[0]) if "/" in command[0] else command[0]
         if self._which(executable) is None:
             return (), "command executable unavailable"
+        if item.shell_kind == "zsh":
+            return zsh_launch(self._which, item, command)
         if item.native_argv is not None and capture_enabled and (tool := _native_agent(command)):
             command = ("bash", "--noprofile", "--rcfile", str(_CAPTURE_STARTUP), "-is", "--",
                        str(item.cwd), tool, *command)
@@ -185,7 +201,8 @@ class GnomeTerminalAdapter:
         if not action.argv:
             return OutcomeKind.SKIP, next(iter(action.warnings), _UNAVAILABLE_WARNING), None
         try:
-            result = self._run(action.argv, target=target)
+            extra = dict(action.environment) if isinstance(action, _GnomeLaunchAction) else {}
+            result = self._run(action.argv, target=target, extra=extra)
         except FileNotFoundError:
             return OutcomeKind.SKIP, _UNAVAILABLE_WARNING, None
         except subprocess.TimeoutExpired:
@@ -206,8 +223,9 @@ class GnomeTerminalAdapter:
 
     def _run(
         self, argv: Sequence[str], *, target: dict[str, str] | None = None,
+        extra: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        environment = {"env": os.environ | target} if target is not None else {}
+        environment = {"env": os.environ | (target or {}) | (extra or {})} if target is not None or extra else {}
         if self._runner is not None:
             return self._runner(argv, timeout=self._launch_timeout, **environment)
         return subprocess.run(

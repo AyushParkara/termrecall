@@ -13,6 +13,7 @@ from __future__ import annotations
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 
+from termrecall.adapters.alacritty import AlacrittyAdapter
 from termrecall.adapters.base import AdapterCapabilities, LaunchAction, LaunchItem, TerminalAdapter
 from termrecall.model import Outcome
 from termrecall.adapters.ghostty import GhosttyAdapter
@@ -24,6 +25,7 @@ from termrecall.adapters.xfce4 import Xfce4TerminalAdapter
 SUPPORTED_ADAPTERS = frozenset(
     {"gnome-terminal", "kitty", "ghostty", "xfce4-terminal", "konsole"}
 )
+HISTORY_ADAPTERS = SUPPORTED_ADAPTERS | {AlacrittyAdapter.name}
 SUPPORTED_DESKTOPS = frozenset(
     {"X-Cinnamon", "Cinnamon", "GNOME", "ubuntu:GNOME", "XFCE", "KDE"}
 )
@@ -40,6 +42,7 @@ _ADAPTER_FACTORIES: dict[str, Callable[..., TerminalAdapter]] = {
     "xfce4-terminal": Xfce4TerminalAdapter,
     "konsole": KonsoleAdapter,
 }
+_DETECTION_ORDER = tuple(_ADAPTER_FACTORIES)
 
 
 def create_adapter(name: str, which: Resolver = shutil.which) -> TerminalAdapter:
@@ -55,16 +58,31 @@ def create_adapter(name: str, which: Resolver = shutil.which) -> TerminalAdapter
 
 def detect_adapter(which: Resolver = shutil.which) -> str | None:
     """Return the first supported adapter name that is installed, else ``None``."""
-    for name in (
-        "gnome-terminal",
-        "kitty",
-        "ghostty",
-        "xfce4-terminal",
-        "konsole",
-    ):
+    for name in _DETECTION_ORDER:
         if create_adapter(name, which).detect():
             return name
     return None
+
+
+def create_history_adapter(name: str, which: Resolver = shutil.which) -> TerminalAdapter:
+    """Return a terminal implementation for reviewed history launches."""
+    if name == AlacrittyAdapter.name:
+        return AlacrittyAdapter(which)
+    return create_adapter(name, which)
+
+
+def detect_history_adapter(which: Resolver = shutil.which, *, native_only: bool = False) -> str | None:
+    """Select an installed history launcher that can handle the reviewed batch."""
+    if native_only:
+        for name in (*_DETECTION_ORDER, AlacrittyAdapter.name):
+            adapter = create_history_adapter(name, which)
+            if getattr(adapter, "supports_native_argv", False) and adapter.detect():
+                return name
+        return None
+    name = detect_adapter(which)
+    if name is None and AlacrittyAdapter(which).detect():
+        return AlacrittyAdapter.name
+    return name
 
 
 def get_adapter_for_shell(

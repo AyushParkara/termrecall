@@ -5,17 +5,19 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
 from termrecall.adapters.base import LaunchItem
-from termrecall.adapters.registry import create_adapter, detect_adapter
-from termrecall.backends import RestoreCandidate, candidates_from_timestamp, relative_time, tool_display_name
-from termrecall.model import Outcome, OutcomeKind
+from termrecall.adapters.registry import create_history_adapter, detect_history_adapter
+from termrecall.backends import RestoreCandidate, _resume_command_for, candidates_from_timestamp, relative_time, tool_display_name
+from termrecall.model import OmpBinding, Outcome, OutcomeKind
+from termrecall.omp_capture import resolve_bound_omp
 from termrecall.pi_capture import pi_file_matches
-from termrecall.sessions import clean_preview
+from termrecall.sessions import clean_preview, configured_history
 from termrecall.smart_query import apply_query, paginate, parse_query
 
 
@@ -58,6 +60,8 @@ def _render_page(
     for offset, candidate in enumerate(visible, 1):
         number = start + offset - 1
         tool = tool_display_name(candidate.tool, clean_preview(candidate.tool) or "Shell")
+        if candidate.store != "default":
+            tool += f" ({terminal_text(candidate.store)})"
         age = relative_time(candidate.last_activity)
         availability = "  ·  Directory only" if candidate.unavailable_reason else ""
         print(f"  {number:>3}  {tool}  ·  {age}{availability}", file=stdout)
@@ -195,7 +199,11 @@ class HistoryItem:
     @property
     def action(self) -> str:
         identity = f"{self.candidate.tool} {self.candidate.session_id}"
+        if self.candidate.store != "default":
+            identity += f" ({self.candidate.store})"
         if self.command:
+            if self.candidate.provider_argv:
+                return f"Resume {identity} using {self.command}"
             return f"Resume {identity}"
         suffix = f" ({self.reason})" if self.reason else ""
         return f"Open directory only for {identity}{suffix}"
@@ -225,32 +233,55 @@ def prepare_history(
 
 def launch_history(
     items: Sequence[HistoryItem], *, on_launch: Callable[[int], None] | None = None,
+    terminal: str | None = None,
 ) -> tuple[Outcome, ...]:
     """Launch the reviewed batch and return one outcome per item in selection order."""
     if not items:
         return ()
-    adapter_name = detect_adapter()
+    has_provider_launch = any(item.command and item.candidate.provider_argv for item in items)
+    adapter_name = terminal or detect_history_adapter(native_only=has_provider_launch)
     if adapter_name is None:
         raise HistoryLaunchError("No supported terminal detected.")
     try:
-        adapter = create_adapter(adapter_name)
+        adapter = create_history_adapter(adapter_name)
     except ValueError as exc:
         raise HistoryLaunchError(f"Unable to create terminal adapter: {exc}") from exc
+    if terminal and not adapter.detect():
+        raise HistoryLaunchError(f"Requested terminal is unavailable: {terminal}")
 
     launch_items = []
     outcomes: dict[str, Outcome] = {}
+    providers = {}
+    if has_provider_launch:
+        current, _ = configured_history(Path.home())
+        providers = {(row.tool, row.store, row.session_id): row for row in current}
     for item in items:
         candidate, directory, command = item.candidate, item.directory, item.command
         identifier = candidate.item_id
         if not _available_history_directory(directory):
             outcomes[identifier] = Outcome(identifier, OutcomeKind.SKIP, "Directory unavailable. Skipping.")
+        elif command and candidate.provider_argv:
+            current = providers.get((candidate.tool, candidate.store, candidate.session_id))
+            if (current is None or current.cwd != str(directory) or current.source_path != candidate.source_path
+                    or current.provider_argv != candidate.provider_argv
+                    or shutil.which(candidate.provider_argv[0]) is None):
+                outcomes[identifier] = Outcome(identifier, OutcomeKind.SKIP, "Configured provider selection changed or is unavailable.")
+            elif not getattr(adapter, "supports_native_argv", False):
+                outcomes[identifier] = Outcome(identifier, OutcomeKind.SKIP, "This terminal cannot run configured provider arguments directly.")
+            else:
+                launch_items.append(LaunchItem(identifier, directory, None, native_argv=candidate.provider_argv))
         elif command and candidate.tool == "pi" and not pi_file_matches(
             Path(candidate.source_path), candidate.session_id, directory,
         ):
             outcomes[identifier] = Outcome(
                 identifier, OutcomeKind.SKIP, "Selected Pi conversation changed or is unavailable. Skipping.",
             )
-        elif command and adapter_name == "gnome-terminal":
+        elif command and candidate.tool == "omp" and not _omp_selection_matches(candidate, directory, command):
+            outcomes[identifier] = Outcome(identifier, OutcomeKind.SKIP, "Selected Oh My Pi conversation changed or is unavailable. Skipping.")
+        elif (command and candidate.tool in {"aider", "copilot", "gemini"}
+              and not _history_selection_matches(candidate, directory, command)):
+            outcomes[identifier] = Outcome(identifier, OutcomeKind.SKIP, "Selected history changed or is unavailable. Skipping.")
+        elif command and getattr(adapter, "supports_native_argv", False):
             launch_items.append(LaunchItem(identifier, directory, None, native_argv=tuple(shlex.split(command))))
         else:
             launch_items.append(LaunchItem(identifier, directory, command))
@@ -266,9 +297,25 @@ def launch_history(
     )
 
 
+def _history_selection_matches(candidate: RestoreCandidate, directory: Path, command: str) -> bool:
+    return _resume_command_for(
+        candidate.tool, candidate.session_id, candidate.store,
+        source_path=candidate.source_path, cwd=str(directory), home=Path.home(),
+    ) == command
+
+
+def _omp_selection_matches(candidate: RestoreCandidate, directory: Path, command: str) -> bool:
+    try:
+        binding = OmpBinding(candidate.session_id, candidate.source_path)
+    except ValueError:
+        return False
+    argv = resolve_bound_omp(binding, Path.home(), directory)
+    return bool(argv) and shlex.join(argv) == command and shutil.which("omp") is not None
+
+
 def run_smart_restore(
     stdin: TextIO, stdout: TextIO, stderr: TextIO, *,
-    select_all: bool = False, directory_only: bool = False,
+    select_all: bool = False, directory_only: bool = False, terminal: str | None = None,
 ) -> int:
     """Browse and restore saved agent conversations without a service."""
     if not select_all and not stdin.isatty():
@@ -312,11 +359,11 @@ def run_smart_restore(
         return 2
 
     def show_launch(count: int) -> None:
-        noun = "tab" if count == 1 else "tabs"
+        noun = "selection" if count == 1 else "selections"
         print(f"\n  Opening {count} {noun}…", file=stdout, flush=True)
 
     try:
-        outcomes = launch_history(pending, on_launch=show_launch)
+        outcomes = launch_history(pending, on_launch=show_launch, terminal=terminal)
     except HistoryLaunchError as exc:
         print(str(exc), file=stderr)
         return 3

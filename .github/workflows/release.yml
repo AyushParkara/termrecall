@@ -1,13 +1,15 @@
-name: Publish to PyPI
+name: Verify Linux distributions and publish to PyPI
 
 on:
+  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions: {}
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -28,15 +30,48 @@ jobs:
           export PATH="/opt/python/cp312-cp312/bin:$PATH"
           python -m venv /tmp/build-env
           source /tmp/build-env/bin/activate
-          python -m pip install 'build>=1,<2' 'twine>=6,<7'
+          python -m pip install 'build>=1,<2' 'twine>=6,<7' 'setuptools>=68'
           python -m build --outdir /tmp/dist
           auditwheel repair --plat manylinux_2_28_x86_64 -w /artifacts /tmp/dist/*.whl
           cp /tmp/dist/*.tar.gz /artifacts/
           python -m twine check --strict /artifacts/*.tar.gz /artifacts/*.whl
+          python - /artifacts/*.tar.gz <<'PY'
+          import sys
+          from tarfile import open as open_tar
+
+          with open_tar(sys.argv[1], 'r:gz') as source:
+              assert any(entry.isfile() and entry.name.partition('/')[2] == 'native/termrecall-darwin-process.c'
+                         for entry in source), 'source archive lacks the private Darwin inventory helper'
+          PY
           python -m venv /tmp/check-env
           /tmp/check-env/bin/python -m pip install --no-index --no-deps /artifacts/*.whl
           /tmp/check-env/bin/termrecall --help
+          /tmp/check-env/bin/termrecall providers | grep -F 'Built-in saved history:'
+          PYTHONPATH=/source/src python -m unittest discover -s /source/tests
+          XDG_STATE_HOME=$(mktemp -d)
+          export XDG_STATE_HOME
+          /tmp/check-env/bin/termrecall agents --collect
+          test -s "$XDG_STATE_HOME/termrecall/agents-current-boot.json"
+          /tmp/check-env/bin/termrecall agents --previous-boot | grep -Fx 'No automatic observation from an earlier boot.'
+          extension_path=$(/tmp/check-env/bin/termrecall omp-extension-path)
+          test -s "$extension_path"
+          test -s "$(/tmp/check-env/bin/termrecall zsh-hook-path)"
+          test -s "$(/tmp/check-env/bin/termrecall gtk-layout-path)"
+          /tmp/check-env/bin/python - <<'PY'
+          import os
+          from importlib.resources import files
+          package = files('termrecall')
+          helper = package.joinpath('libexec', 'termrecall-nonblock')
+          assert helper.is_file() and os.access(helper, os.X_OK)
+          units = package.joinpath('data', 'systemd')
+          assert units.joinpath('termrecall-agents.service').is_file()
+          assert units.joinpath('termrecall-agents.timer').is_file()
+          PY
           BUILD
+      - name: Verify Oh My Pi reporter ordering with Node
+        run: |
+          node --version
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_omp_reporter.py' -v
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: termrecall-distributions
@@ -44,6 +79,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
     environment:

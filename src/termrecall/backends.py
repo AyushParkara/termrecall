@@ -38,6 +38,7 @@ from termrecall.adapters.resume import NATIVE_HISTORY_TOOLS
 from termrecall.model import MAX_ID_CHARS
 from termrecall.sessions import (
     SessionRecord,
+    discovery_env,
     list_sessions,
     normalize_activity,
     parse_activity,
@@ -80,6 +81,10 @@ TOOL_DISPLAY_NAMES = {
     "opencode": "OpenCode",
     "hermes": "Hermes",
     "claude": "Claude Code",
+    "omp": "Oh My Pi",
+    "gemini": "Gemini CLI",
+    "copilot": "GitHub Copilot CLI",
+    "aider": "Aider",
 }
 
 
@@ -116,6 +121,7 @@ class RestoreCandidate:
     title: str = ""         # session display name where the store has one
     unavailable_reason: str = ""
     source_path: str = ""
+    provider_argv: tuple[str, ...] = ()
 
     @property
     def activity_known(self) -> bool:
@@ -174,6 +180,8 @@ def _resume_command_for(
     store: str = "default",
     *,
     source_path: str = "",
+    cwd: str = "",
+    home: Path | None = None,
 ) -> str:
     """Build the resume argv for a tool+session (best-effort; empty on failure).
 
@@ -182,6 +190,38 @@ def _resume_command_for(
     """
     if tool not in NATIVE_HISTORY_TOOLS or not session_id:
         return ""
+    if tool == "aider":
+        from termrecall.aider_history import resolve_aider_history
+
+        argv = resolve_aider_history(session_id, Path(cwd), Path(source_path))
+        return shlex.join(argv) if argv and shutil.which("aider") else ""
+    if tool == "copilot":
+        from termrecall.copilot_history import validate_copilot_session
+
+        source = Path(store) / "session-state" / session_id / "events.jsonl"
+        if (str(source) == source_path and shutil.which("env") and shutil.which("copilot")
+                and validate_copilot_session(session_id, cwd, store)):
+            return shlex.join(("env", f"COPILOT_HOME={store}", "copilot", "--session-id", session_id))
+        return ""
+    if tool == "gemini":
+        from termrecall.gemini_history import resolve_gemini_history
+
+        profile_home = home or Path.home()
+        env = discovery_env(profile_home)
+        record = SessionRecord(tool, session_id, cwd, source_path=source_path, store=store)
+        if resolve_gemini_history(record, profile_home, env) is not None:
+            return _gemini_command(record, profile_home, env)
+        return ""
+    if tool == "omp":
+        from termrecall.model import OmpBinding
+        from termrecall.omp_capture import resolve_bound_omp
+
+        try:
+            binding = OmpBinding(session_id, source_path)
+        except ValueError:
+            return ""
+        argv = resolve_bound_omp(binding, home if home is not None else Path.home(), Path(cwd))
+        return shlex.join(argv) if argv and argv[2] == store and shutil.which("omp") else ""
     try:
         from termrecall.adapters.resume import build_resume_argv, find_resume_adapter
         match = find_resume_adapter(tool)
@@ -218,22 +258,48 @@ def _resume_unavailable_reason(tool: str) -> str:
 
     if shutil.which(tool) is None:
         return f"Native resume is unavailable: {tool} was not found on PATH."
+    known = _KNOWN_NATIVE_RESUME.get(tool)
+    if known is None:
+        return f"Native resume is unavailable for this {tool} conversation."
     if not _probe_help_output(tool, shutil.which):
         return f"Native resume is unavailable: {tool} --help failed or printed nothing."
-    known = _KNOWN_NATIVE_RESUME.get(tool)
-    if known is not None:
-        options = " or ".join(known[1])
-        return f"Native resume is unavailable: {tool} --help does not list {options}."
-    return f"Native resume is unavailable for this {tool} conversation."
+    options = " or ".join(known[1])
+    return f"Native resume is unavailable: {tool} --help does not list {options}."
 
 
-def _candidate_from_record(record: SessionRecord, *, source: str, item_id: str | None = None) -> RestoreCandidate:
+def _gemini_command(record: SessionRecord, home: Path, env: Mapping[str, str] | None) -> str:
+    if not shutil.which("env") or not shutil.which("gemini"):
+        return ""
+    values = discovery_env(home, env)
+    return shlex.join((
+        "env", f"GEMINI_CLI_HOME={values.get('GEMINI_CLI_HOME') or home}",
+        f"SANDBOX={values.get('SANDBOX', '')}", "gemini", "--resume", record.session_id,
+    ))
+
+
+def _candidate_from_record(
+    record: SessionRecord, *, source: str, item_id: str | None = None, home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> RestoreCandidate:
     reason = record.unavailable_reason
     command = ""
-    if record.tool not in NATIVE_HISTORY_TOOLS:
+    if record.provider_argv:
+        if not reason and shutil.which(record.provider_argv[0]) is not None:
+            command = shlex.join(record.provider_argv)
+        else:
+            reason = reason or "The configured provider executable is unavailable."
+    elif record.tool not in NATIVE_HISTORY_TOOLS:
         reason = reason or "This history format has no supported native resume command."
     elif not reason:
-        command = _resume_command_for(record.tool, record.session_id, record.store, source_path=record.source_path)
+        if record.tool == "gemini":
+            # The reader already verifies the project mapping. Recheck the selected
+            # file at launch without scanning it again for each displayed row.
+            command = _gemini_command(record, home or Path.home(), env)
+        else:
+            command = _resume_command_for(
+                record.tool, record.session_id, record.store,
+                source_path=record.source_path, cwd=record.cwd, home=home,
+            )
         if not command:
             reason = _resume_unavailable_reason(record.tool)
     return RestoreCandidate(
@@ -250,12 +316,14 @@ def _candidate_from_record(record: SessionRecord, *, source: str, item_id: str |
         title=record.title,
         unavailable_reason=reason,
         source_path=record.source_path,
+        provider_argv=record.provider_argv,
     )
 
 
 def candidates_from_timestamp(
     home: Path,
     env: Mapping[str, str] | None = None,
+    *, project: Path | None = None,
 ) -> list[RestoreCandidate]:
     """Discover restorable sessions from the tools' own stores, no background.
 
@@ -266,7 +334,7 @@ def candidates_from_timestamp(
     working unchanged.
     """
     try:
-        sessions = list_sessions(home=lambda: home, env=env)
+        sessions = list_sessions(home=lambda: home, env=env, project=project)
     except (OSError, ValueError):
         return []
     by_group: dict[tuple[str, str, str], list[SessionRecord]] = {}
@@ -277,14 +345,14 @@ def candidates_from_timestamp(
     candidates: list[RestoreCandidate] = []
     for group in by_group.values():
         for rec in sort_records_by_activity(group):
-            candidates.append(_candidate_from_record(rec, source="timestamp"))
+            candidates.append(_candidate_from_record(rec, source="timestamp", home=home, env=env))
     return order_candidates(candidates)
 
 
 def candidates_from_capture(workspace_items, *, home: Path | None = None) -> list[RestoreCandidate]:
     """Convert a capture-backend RecoveryWorkspace into candidates.
 
-    Each candidate preserves its capture item ID. Resume requires an exact Pi
+    Each candidate preserves its capture item ID. Resume requires an exact
     binding whose file can still be verified in that tool's store.
     """
     candidates: list[RestoreCandidate] = []
@@ -298,12 +366,13 @@ def candidates_from_capture(workspace_items, *, home: Path | None = None) -> lis
                 from termrecall.classifier import _parse_one_simple_command
                 command_text = command.executable or command.display
                 tool = _parse_one_simple_command(command_text).executable
-            binding = getattr(item.shell, "pi_binding", None) or getattr(item.shell, "codex_binding", None)
+            binding = getattr(item.shell, f"{tool}_binding", None) if tool in {"pi", "codex", "omp"} else None
             native_argv = ()
-            if tool in ("pi", "codex") and binding is not None:
+            if binding is not None:
                 from termrecall.adapters.resume import find_resume_adapter
                 from termrecall.recovery import bound_agent_argv
-                if find_resume_adapter(tool) is not None:
+                available = shutil.which(tool) is not None if tool == "omp" else find_resume_adapter(tool) is not None
+                if available:
                     native_argv = bound_agent_argv(item.shell, tool, home or Path.home())
             candidates.append(RestoreCandidate(
                 item_id=item.item_id,

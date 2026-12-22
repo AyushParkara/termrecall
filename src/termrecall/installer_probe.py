@@ -446,6 +446,9 @@ def has_private_write_access(fd: int, metadata: os.stat_result) -> bool:
         return False
     if not metadata.st_mode & stat.S_IWGRP:
         return True
+    if not hasattr(os, "getxattr"):
+        # Without POSIX ACL xattr inspection (e.g., macOS), fail closed on group-writable dirs.
+        return False
     try:
         # An extended ACL can grant write access outside the owning group.
         os.getxattr(fd, "system.posix_acl_access")

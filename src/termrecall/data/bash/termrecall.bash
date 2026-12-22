@@ -35,6 +35,74 @@ __termrecall_json_string() {
     REPLY=$value
 }
 
+# Tab title and terminal profile. The terminal cannot report either back (see
+# docs on feasibility), so the hook records what it knows itself: a title the
+# user set with termrecall_title and values handed over by a restore launch.
+__termrecall_title=
+__termrecall_profile=
+__termrecall_meta_dirty=0
+# ${__termrecall_title} is expanded by Bash's prompt expansion, which does not
+# re-scan the value, so title text can never run as a command substitution.
+__termrecall_title_suffix='\[\e]0;${__termrecall_title}\a\]'
+
+# Check one untrusted text value into REPLY: no control characters (C0, DEL,
+# C1 as UTF-8) so it cannot end an OSC string early, at most 256 bytes and not
+# blank. The service independently validates the character and length limits.
+__termrecall_clean_text() {
+    local value=${1-}
+    local LC_ALL=C
+    [[ $value != *[$'\001'-$'\037']* && $value != *$'\177'* ]] || return 1
+    [[ $value != *$'\302'[$'\200'-$'\237']* ]] || return 1
+    ((${#value} <= 256)) || return 1
+    [[ $value == *[![:space:]]* ]] || return 1
+    REPLY=$value
+}
+
+termrecall_title() {
+    if [[ ${__termrecall_adapter-} != gnome-terminal ]]; then
+        return 2
+    fi
+    local title="$*"
+    if (($# == 0)); then
+        PS1=${PS1%"$__termrecall_title_suffix"}
+        __termrecall_title=
+    elif (( ${#title} <= 64 )) && __termrecall_clean_text "$title"; then
+        __termrecall_title=$REPLY
+    else
+        builtin printf 'termrecall_title: title must be printable text\n' >&2
+        return 2
+    fi
+    __termrecall_meta_dirty=1
+    return 0
+}
+
+__termrecall_adopt_restore() {
+    [[ ${__termrecall_adapter-} == gnome-terminal ]] || return 0
+    if [[ -n ${TERMRECALL_RESTORE_TITLE-} ]] && __termrecall_clean_text "$TERMRECALL_RESTORE_TITLE"; then
+        __termrecall_title=$REPLY
+        __termrecall_meta_dirty=1
+    fi
+    if [[ -n ${TERMRECALL_RESTORE_PROFILE-} ]] && __termrecall_clean_text "$TERMRECALL_RESTORE_PROFILE"; then
+        __termrecall_profile=$REPLY
+        __termrecall_meta_dirty=1
+    fi
+    unset TERMRECALL_RESTORE_TITLE TERMRECALL_RESTORE_PROFILE
+}
+
+__termrecall_sync_meta() {
+    local title profile
+    if [[ -n $__termrecall_title && $PS1 != *"$__termrecall_title_suffix" ]]; then
+        PS1+=$__termrecall_title_suffix
+    fi
+    [[ $__termrecall_meta_dirty == 1 ]] || return 0
+    __termrecall_json_string "$__termrecall_title" || return 0
+    title=$REPLY
+    __termrecall_json_string "$__termrecall_profile" || return 0
+    profile=$REPLY
+    __termrecall_queue "{\"schema_version\":1,\"type\":\"tab_meta\",\"shell_id\":\"$TERMRECALL_SHELL_ID\",\"title\":\"$title\",\"profile\":\"$profile\"}"
+    __termrecall_meta_dirty=0
+}
+
 __termrecall_queue() {
     local frame=${1-} length
     local LC_ALL=C
@@ -146,6 +214,7 @@ __termrecall_prompt() {
         frame="{\"schema_version\":1,\"type\":\"prompt_ready\",\"shell_id\":\"$TERMRECALL_SHELL_ID\",\"cwd\":\"$escaped\"}"
         __termrecall_queue "$frame"
     fi
+    __termrecall_sync_meta
     __termrecall_busy=0
     return "$prior_status"
 }
@@ -169,7 +238,7 @@ __termrecall_debug_trap() {
     trap '__termrecall_debug_trap' DEBUG
     if ((prior_debug_status == 0)); then
         case $command in
-            __termrecall_*|termrecall_uninstall*) ;;
+            __termrecall_*|termrecall_uninstall*|termrecall_title|termrecall_title\ *) ;;
             *)
                 if [[ $command == exit || $command == exit\ * || $command == logout || $command == logout\ * ]]; then
                     if [[ ${__termrecall_explicit_exit_sent-} != 1 ]]; then
@@ -247,6 +316,8 @@ termrecall_uninstall() {
     if [[ -n ${TERMRECALL_BRIDGE_PID-} ]]; then
         kill "$TERMRECALL_BRIDGE_PID" 2>/dev/null || :
     fi
+    PS1=${PS1%"$__termrecall_title_suffix"}
+    unset -f termrecall_title
     unset TERMRECALL_BRIDGE_FD TERMRECALL_BRIDGE_PID __termrecall_installed TERMRECALL_SHELL_ID TERMRECALL_ACTIVE_COMMAND
     return "$prior_status"
 }
@@ -274,6 +345,7 @@ else
     PROMPT_COMMAND=(__termrecall_prompt)
 fi
 
+__termrecall_adopt_restore
 __termrecall_history_skips "" || :
 __termrecall_start_bridge
 if [[ -n ${TERMRECALL_BRIDGE_FD-} ]]; then

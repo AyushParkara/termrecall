@@ -470,6 +470,19 @@ def installer_bootstrap(argv: Sequence[str] | None = None) -> int:
     if fresh_plan.plan_digest != expected_digest:
         return _exit_code(LifecycleExit.REFUSED)
     result = execute_setup(fresh_plan, setup_request, paths, uid)
+    if (result in {LifecycleExit.OK, LifecycleExit.WARNING} and not setup_request.dry_run
+            and not fresh_plan.prior.present and setup_request.mode in {SetupMode.FULL, SetupMode.INTERACTIVE}):
+        # Cinnamon owns this preference. Set it only on a fresh desktop install,
+        # after activation, so upgrades never restore a shortcut the user removed.
+        from termrecall.desktop_shortcut import install_default_shortcut
+
+        try:
+            installed = install_default_shortcut(paths.home, paths.xdg_config_home, paths.command_links[0])
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            print(f"TermRecall installed, but the default keyboard shortcut could not be set: {exc}", file=sys.stderr)
+        else:
+            if installed:
+                print("TermRecall shortcut: Super+Shift+T opens Live terminals.")
     return _exit_code(result)
 
 

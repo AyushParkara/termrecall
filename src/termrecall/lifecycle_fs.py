@@ -98,7 +98,9 @@ def _validate_canonical_abs(path: Path) -> None:
         raise UnsafeLifecyclePath("path must be a canonical absolute path")
 
 
-def _open_dir_chain(path: Path, *, create_uid: int | None = None) -> tuple[int, NodeIdentity]:
+def _open_dir_chain(
+    path: Path, *, create_uid: int | None = None, sync_created: bool = False,
+) -> tuple[int, NodeIdentity]:
     """Open an absolute directory path descriptor-relatively from ``/``.
 
     Each component is opened with ``O_DIRECTORY | O_NOFOLLOW`` so a symlinked
@@ -118,7 +120,12 @@ def _open_dir_chain(path: Path, *, create_uid: int | None = None) -> tuple[int, 
                 if create_uid is None:
                     raise
                 _validate_parent_fd(fd, create_uid)
-                os.mkdir(part, 0o700, dir_fd=fd)
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass  # Another writer may have created the same component.
+                if sync_created:
+                    os.fsync(fd)
                 child = os.open(part, _O_DIR, dir_fd=fd)
             except (UnsafeLifecyclePath, OSError):
                 os.close(fd)
@@ -170,9 +177,9 @@ def _validate_parent_fd(parent_fd: int, uid: int) -> None:
         raise UnsafeLifecyclePath("parent is writable outside a verified private user group")
 
 
-def ensure_parent_directory(path: Path, uid: int) -> None:
-    """Create missing user-owned parent directories without following symlinks."""
-    fd, _ = _open_dir_chain(path.parent, create_uid=uid)
+def ensure_parent_directory(path: Path, uid: int, *, durable: bool = False) -> None:
+    """Create missing user-owned parents, optionally syncing created entries."""
+    fd, _ = _open_dir_chain(path.parent, create_uid=uid, sync_created=durable)
     os.close(fd)
 
 

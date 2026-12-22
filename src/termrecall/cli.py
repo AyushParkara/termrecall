@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import redirect_stderr, suppress
 from dataclasses import replace
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
 from termrecall.client import ServiceClient, ServiceUnavailable
 from termrecall.backends import RestoreCandidate, candidates_from_timestamp, relative_time
@@ -33,6 +33,10 @@ from termrecall.protocol import (
     ErrorResponse,
     RecoveryItemView,
     RestoreExecuteRequest,
+    RestoreFallbackAction,
+    RestoreFallbackExecuteRequest,
+    RestoreFallbackPreviewRequest,
+    RestoreFallbackPreviewResponse,
     RestoreListRequest,
     RestoreListResponse,
     RestoreOptionView,
@@ -45,6 +49,9 @@ from termrecall.protocol import (
     StatusRequest,
     StatusResponse,
 )
+
+if TYPE_CHECKING:
+    from termrecall.tty_inventory import TTYSession
 
 EXIT_OK = 0
 EXIT_WARNING = 1
@@ -82,11 +89,27 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{status,snapshot,list,restore,gui,sessions,discard,doctor,setup,autostart,uninstall,chooser}",
     )
-    commands.add_parser("status", help="show service and durability status")
+    commands.add_parser("status", help="show live detection, capture service, and durability status")
+    commands.add_parser("live", help="list detected open Bash tabs (read-only, no service needed)")
+    commands.add_parser("ttys", help="list controlling TTY sessions and visible foreground members (Linux, macOS)")
+    agents = commands.add_parser("agents", help="inspect coding-agent processes and saved TTY observations (Linux, macOS)")
+    agents.add_argument("--process-name", action="append", metavar="NAME",
+                        help="also observe this exact process name (repeatable for live or --save)")
+    observation = agents.add_mutually_exclusive_group()
+    observation.add_argument("--save", action="store_true", help="save the current agent observation locally")
+    observation.add_argument("--last", action="store_true", help="read the last explicitly saved agent observation")
+    observation.add_argument("--collect", action="store_true", help="take one automatic agent and TTY observation (for a user timer)")
+    observation.add_argument("--watch", type=int, metavar="SECONDS",
+                             help="collect in the foreground at intervals of 5 to 3600 seconds")
+    observation.add_argument("--previous-boot", action="store_true", help="read the last automatic agent and TTY observation from an earlier boot")
     commands.add_parser("snapshot", help="synchronously save current state")
     commands.add_parser("pi-extension-path", help="print the installed Pi capture extension path")
+    commands.add_parser("omp-extension-path", help="print the installed Oh My Pi capture extension path")
+    commands.add_parser("zsh-hook-path", help="print the installed Zsh capture hook path")
+    commands.add_parser("launchd-plist-path", help="print the installed macOS launchd agent plist template path")
+    launchd = commands.add_parser("launchd-plist", help="render the macOS launchd agent plist for an installed termrecall binary")
+    launchd.add_argument("--executable", help="absolute path to the termrecall executable (defaults to PATH lookup)")
     commands.add_parser("kitty-watcher-path", help="print the installed Kitty layout watcher path")
     commands.add_parser("gtk-layout-path", help="print the installed GTK 3 terminal layout module path")
     commands.add_parser("codex-hook-command", help="print the command for the optional Codex SessionStart hook")
@@ -94,6 +117,9 @@ def build_parser() -> argparse.ArgumentParser:
     gui = commands.add_parser("gui", help="open the desktop restore picker")
     gui_mode = gui.add_mutually_exclusive_group()
     gui_mode.add_argument("--workspace", action="store_true", help="start on the captured workspace")
+    gui_mode.add_argument("--live", action="store_true", help="start on the live terminals view")
+    gui_mode.add_argument("--ttys", action="store_true", help="start on the read-only TTY inventory")
+    gui_mode.add_argument("--previous-boot", action="store_true", help="show the last automatic agent observation from an earlier boot")
     gui_mode.add_argument("--print-launcher", action="store_true", help="print an app menu desktop entry")
     restore = commands.add_parser("restore", help="restore selected terminal items")
     selection = restore.add_mutually_exclusive_group()
@@ -104,6 +130,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="session source: auto = background server if running, else timestamp fallback; capture = background server only; timestamp = tool stores only, no server")
     restore.add_argument("--confirm-all-history", action="store_true",
         help="allow --all to select every historical session in timestamp mode")
+    from termrecall.adapters.registry import HISTORY_ADAPTERS
+
+    restore.add_argument("--terminal", choices=sorted(HISTORY_ADAPTERS), help="choose a terminal for saved history")
+    for name, help_text in (
+        ("restore-preview", "preview an alternate terminal choice only; never launch or restore"),
+        ("restore-alternate", "review and approve an alternate terminal for one captured item"),
+    ):
+        alternate = commands.add_parser(name, help=help_text)
+        alternate.add_argument("--workspace", required=True, metavar="ID", help="recovery workspace ID")
+        alternate.add_argument("--item", required=True, metavar="ID", help="recovery item ID")
+        alternate.add_argument("--terminal", required=True, metavar="ADAPTER", help="requested terminal adapter ID")
+        alternate.add_argument("--action", required=True, choices=tuple(action.value for action in RestoreFallbackAction))
+        alternate.add_argument("--retry", metavar="ATTEMPT", help="review a retry of an earlier alternate attempt")
     discard = commands.add_parser("discard", help="permanently discard one recovery workspace")
     discard.add_argument("workspace")
     discard.add_argument("--yes", action="store_true", help="skip typed confirmation")
@@ -112,6 +151,26 @@ def build_parser() -> argparse.ArgumentParser:
     sessions.add_argument("--cwd", help="only sessions in this directory")
     sessions.add_argument("--limit", type=_positive_int, default=20, help="max sessions to show (1 or more)")
     sessions.add_argument("--json", action="store_true", help="print the sessions as a JSON array")
+    commands.add_parser("providers", help="show built-in and configured saved-history providers")
+    t3_thread = commands.add_parser("open-t3-thread", help="review and open an existing T3 Code thread link")
+    t3_thread.add_argument("url", help="URL copied using T3 Code’s Copy thread link action")
+    t3_bookmark = commands.add_parser("remember-t3-thread", help="save an exact T3 Code thread link locally")
+    t3_bookmark.add_argument("url", help="URL copied using T3 Code’s Copy thread link action")
+    t3_bookmark.add_argument("--title", default="", help="optional local label for the thread")
+    t3_forget = commands.add_parser("forget-t3-thread", help="remove a locally saved T3 Code thread link")
+    t3_forget.add_argument("url", help="exact saved T3 Code thread URL")
+    commands.add_parser("t3-threads", help="list locally saved T3 Code thread links")
+    tmux = commands.add_parser("attach-tmux", help="review and attach to one surviving tmux session")
+    tmux.add_argument("--socket", required=True, help="absolute path to the existing tmux socket")
+    tmux.add_argument("--session", required=True, help="exact tmux session ID, such as '$1'")
+    tmux.add_argument("--preview", action="store_true", help="show the session identity without attaching")
+    tmux_save = commands.add_parser("tmux-save", help="save live tmux session, window, and pane directories to a private JSON file")
+    tmux_save.add_argument("--socket", required=True, help="absolute path to the existing tmux socket")
+    tmux_save.add_argument("--out", required=True, help="absolute path for the private mode-0600 snapshot file")
+    tmux_recreate = commands.add_parser("tmux-recreate", help="review and recreate tmux windows/panes as plain shells in saved directories")
+    tmux_recreate.add_argument("--socket", required=True, help="absolute path to the target tmux socket")
+    tmux_recreate.add_argument("--file", required=True, help="absolute path to the saved tmux layout snapshot")
+    tmux_recreate.add_argument("--preview", action="store_true", help="print planned tmux actions without creating sessions")
     doctor = commands.add_parser("doctor", help="check local integration and safety")
     doctor.add_argument("--cleanup-stale-socket", action="store_true", help="remove only a lock-verified stale socket")
     setup = commands.add_parser("setup", help="configure installed Bash, autostart, and chooser integrations")
@@ -186,12 +245,221 @@ def _request(client: ServiceClient, request: object, stderr: TextIO) -> object |
     return response
 
 
+def _restore_preview(
+    args: argparse.Namespace, client: ServiceClient, stdout: TextIO, stderr: TextIO,
+) -> int:
+    response = _fetch_fallback_preview(args, client, stderr)
+    if response is None:
+        return EXIT_FAILURE
+    print("Preview only — no terminal launched and no restore approved.", file=stdout)
+    _show_fallback_preview(response, stdout)
+    return EXIT_WARNING if response.directory_warning is not None else EXIT_OK
+
+
+def _fetch_fallback_preview(
+    args: argparse.Namespace, client: ServiceClient, stderr: TextIO,
+) -> RestoreFallbackPreviewResponse | None:
+    request = RestoreFallbackPreviewRequest(
+        args.workspace, args.item, args.terminal, RestoreFallbackAction(args.action), args.retry,
+    )
+    try:
+        response = client.request(request)
+    except (ServiceUnavailable, ValueError) as exc:
+        print(f"error: {exc}", file=stderr)
+        return None
+    if isinstance(response, ErrorResponse):
+        # Unlike legacy restore, alternate-terminal preview is not GNOME-only.
+        print(f"error: {response.error.message}", file=stderr)
+        return None
+    if not isinstance(response, RestoreFallbackPreviewResponse) or (
+        response.workspace_id, response.item_id, response.target_adapter, response.action, response.retry_attempt_id,
+    ) != (request.workspace_id, request.item_id, request.target_adapter, request.action, request.retry_attempt_id):
+        print("error: service returned an unexpected preview response", file=stderr)
+        return None
+    return response
+
+
+def _show_fallback_preview(response: RestoreFallbackPreviewResponse, stdout: TextIO) -> None:
+    from termrecall.smart_restore import terminal_text
+
+    print(f"workspace: {response.workspace_id}", file=stdout)
+    print(f"item: {response.item_id}", file=stdout)
+    print(f"recorded terminal: {response.recorded_adapter}", file=stdout)
+    print(f"selected terminal: {response.target_adapter}", file=stdout)
+    print(f"action: {response.action.value}", file=stdout)
+    print(f"effective directory: {terminal_text(response.effective_cwd)}", file=stdout)
+    if response.directory_warning is not None:
+        print(f"directory warning: {response.directory_warning}", file=stdout)
+    if response.conversation is not None:
+        print(f"conversation: {response.conversation.tool} / {response.conversation.session_id}", file=stdout)
+    else:
+        print("conversation: none (directory only)", file=stdout)
+    if response.retry_attempt_id is not None:
+        print(f"retry attempt: {response.retry_attempt_id}", file=stdout)
+
+
+def _restore_alternate(
+    args: argparse.Namespace, client: ServiceClient, stdin: TextIO, stdout: TextIO, stderr: TextIO,
+) -> int:
+    if not stdin.isatty():
+        print("Alternate restore requires interactive approval.", file=stderr)
+        return EXIT_REFUSED
+    preview = _fetch_fallback_preview(args, client, stderr)
+    if preview is None:
+        return EXIT_FAILURE
+    _show_fallback_preview(preview, stdout)
+    try:
+        if args.retry:
+            print("Check whether the earlier attempt opened a terminal. Retry it? [y/N] ",
+                  end="", file=stdout, flush=True)
+            if stdin.readline().strip().casefold() not in {"y", "yes"}:
+                return EXIT_REFUSED
+        print("Restore this item in the selected terminal? [y/N] ", end="", file=stdout, flush=True)
+        if stdin.readline().strip().casefold() not in {"y", "yes"}:
+            return EXIT_REFUSED
+        response = client.request(RestoreFallbackExecuteRequest(preview, confirm_uncertain=bool(args.retry)))
+    except KeyboardInterrupt:
+        print("Restore cancelled. Check the terminal before retrying if a launch was already requested.", file=stderr)
+        return EXIT_REFUSED
+    except (ServiceUnavailable, ValueError) as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_FAILURE
+    if isinstance(response, ErrorResponse):
+        print(f"error: {response.error.message}", file=stderr)
+        return EXIT_FAILURE
+    if (not isinstance(response, RestoreResultResponse) or response.workspace_id != preview.workspace_id
+            or tuple(outcome.item_id for outcome in response.outcomes) != (preview.item_id,)):
+        print("error: service returned an unexpected alternate restore result", file=stderr)
+        return EXIT_FAILURE
+    kind = response.outcomes[0].kind
+    print(f"{preview.item_id} · {_safe_value(response.outcomes[0].message)}", file=stdout)
+    if kind in {OutcomeKind.SUCCESS, OutcomeKind.WARNING}:
+        return EXIT_OK if kind is OutcomeKind.SUCCESS else EXIT_WARNING
+    print(f"Retry this alternate restore with the same options and --retry {response.attempt_id}.", file=stderr)
+    return EXIT_WARNING
+
+
+def _open_t3_thread(url: str, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
+    import webbrowser
+
+    from termrecall.t3_reference import parse_t3_thread_link
+
+    try:
+        reference = parse_t3_thread_link(url)
+    except ValueError as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_REFUSED
+    if not stdin.isatty():
+        print("Opening a T3 thread requires interactive approval.", file=stderr)
+        return EXIT_REFUSED
+    print(f"Open existing T3 thread {reference.url}? [y/N] ", end="", file=stdout, flush=True)
+    try:
+        if stdin.readline().strip().casefold() not in {"y", "yes"}:
+            return EXIT_REFUSED
+        if webbrowser.open(reference.url, new=2):
+            return EXIT_OK
+    except KeyboardInterrupt:
+        return EXIT_REFUSED
+    except (OSError, webbrowser.Error):
+        pass
+    print("Could not hand the reviewed thread link to the browser.", file=stderr)
+    return EXIT_FAILURE
+
+
+def _watch_agent_observations(interval: int) -> int:
+    from termrecall.agent_snapshot import collect_observation
+
+    stopped = False
+
+    def stop(_signum, _frame):
+        nonlocal stopped
+        stopped = True
+
+    handlers = {}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            handlers[signum] = signal.signal(signum, stop)
+        while not stopped:
+            collect_observation()
+            deadline = time.monotonic() + interval
+            while not stopped and (remaining := deadline - time.monotonic()) > 0:
+                time.sleep(min(remaining, 1.0))
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+    return EXIT_OK
+
+
+def _attach_tmux(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
+    from termrecall.multiplexers import attach_tmux_session, inspect_tmux_session
+    from termrecall.smart_restore import terminal_text
+
+    if not args.preview and not stdin.isatty():
+        print("Attaching to tmux requires interactive approval.", file=stderr)
+        return EXIT_REFUSED
+    try:
+        target = inspect_tmux_session(args.socket, args.session)
+        print(f"tmux session {target.session_id} at {terminal_text(target.socket)}", file=stdout)
+        print(f"Identity {target.identity}", file=stdout)
+        if args.preview:
+            return EXIT_OK
+        print("Attach to this existing session? [y/N] ", end="", file=stdout, flush=True)
+        if stdin.readline().strip().casefold() not in {"y", "yes"}:
+            return EXIT_REFUSED
+        return EXIT_OK if attach_tmux_session(target) == 0 else EXIT_FAILURE
+    except KeyboardInterrupt:
+        return EXIT_REFUSED
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"error: {terminal_text(str(exc))}", file=stderr)
+        return EXIT_FAILURE
+
+
+def _live(stdout: TextIO, stderr: TextIO, *, list_tabs: bool = False) -> int:
+    from collections import Counter
+    from termrecall.processes import live_terminal_shells
+
+    try:
+        if list_tabs:
+            from termrecall.live_jobs import live_terminal_jobs
+
+            rows = live_terminal_jobs()
+            shells = tuple(row.shell for row in rows)
+        else:
+            shells = live_terminal_shells()
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"error: live terminal scan failed: {exc}", file=stderr)
+        return EXIT_FAILURE
+    counts = Counter(shell.adapter for shell in shells)
+    detail = ", ".join(f"{adapter}: {count}" for adapter, count in sorted(counts.items()))
+    print(f"live Bash tabs detected: {len(shells)}" + (f" ({detail})" if detail else ""), file=stdout)
+    if list_tabs:
+        for row in rows:
+            shell = row.shell
+            label = " (live only)" if shell.adapter == "yakuake" else ""
+            print(f"  {shell.adapter}{label} · PID {shell.identity.pid} · {shell.cwd} · Foreground: {row.foreground}", file=stdout)
+    return EXIT_OK
+
+
+def _print_tty_rows(sessions: tuple[TTYSession, ...], stdout: TextIO) -> None:
+    from termrecall.tty_inventory import tty_device_label
+
+    for session in sessions:
+        tty = tty_device_label(session.tty)
+        if session.foreground_pgid is None:
+            foreground = "foreground unconfirmed"
+        else:
+            members = ", ".join(f"{member.name} (PID {member.pid})" for member in session.foreground_members)
+            foreground = f"foreground group {session.foreground_pgid}: {members}"
+        print(f"  SID {session.session_id} · TTY {tty} · {foreground}", file=stdout)
+
+
 def _status(client: ServiceClient, stdout: TextIO, stderr: TextIO) -> int:
+    live_status = _live(stdout, stderr)
     response = _request(client, StatusRequest(), stderr)
     if not isinstance(response, StatusResponse):
         return EXIT_FAILURE
     print("service: reachable", file=stdout)
-    print(f"registered shells: {response.registered_shells}", file=stdout)
+    print(f"registered shells: {response.registered_shells} (Bash hook registrations, not live detections)", file=stdout)
     print(f"dirty/durable generation: {response.dirty_generation}/{response.durable_generation}", file=stdout)
     print(f"write active: {'yes' if response.write_active else 'no'}", file=stdout)
     print(f"recovery items: {response.recovery_item_count}", file=stdout)
@@ -206,21 +474,7 @@ def _status(client: ServiceClient, stdout: TextIO, stderr: TextIO) -> int:
         or bool(response.diagnostics)
     )
     print(f"durability: {'degraded' if degraded else 'healthy'}", file=stdout)
-    # Also show the timestamp (server-less) backend availability, so the user
-    # knows restore works even without the server.
-    try:
-        from termrecall.backends import candidates_from_timestamp, relative_time
-        from pathlib import Path
-        cands = candidates_from_timestamp(Path.home())
-        if cands:
-            top = cands[0]
-            print(f"timestamp backend: {len(cands)} restorable session(s) (no server needed)", file=stdout)
-            print(f"  most recent: {relative_time(top.last_activity)} [{top.tool}] {top.cwd}", file=stdout)
-        else:
-            print("timestamp backend: no sessions found in tool stores", file=stdout)
-    except Exception:
-        pass
-    return EXIT_WARNING if degraded else EXIT_OK
+    return EXIT_WARNING if degraded or live_status != EXIT_OK else EXIT_OK
 
 
 def _snapshot(client: ServiceClient, stdout: TextIO, stderr: TextIO) -> int:
@@ -261,10 +515,17 @@ def _show_item(item: RecoveryItemView, stdout: TextIO) -> None:
     print(f"    restoration level: {item.level.value.upper()}", file=stdout)
     print(f"    reason: {_safe_value(item.reason)}", file=stdout)
     print(f"    directory: {item.directory}", file=stdout)
+    if item.title:
+        print(f"    tab title: {_safe_value(item.title)}", file=stdout)
+    if item.profile:
+        print(f"    terminal profile: {_safe_value(item.profile)}", file=stdout)
     if item.directory_warning is not None:
         print(f"    directory warning: {_safe_value(item.directory_warning)}", file=stdout)
     if item.launch_uncertain:
         print(f"    {_uncertain_launch_hint(item)}", file=stdout)
+    elif item.fallback_retry_attempt_id is not None:
+        print(f"    Review another alternate launch with restore-alternate --retry {item.fallback_retry_attempt_id}.",
+              file=stdout)
     if item.agent_tool:
         print(f"    agent: {item.agent_tool}", file=stdout)
         if item.bound_session_id:
@@ -370,6 +631,9 @@ def _readline(stdin: TextIO) -> str | None:
 
 def _uncertain_launch_hint(item: RecoveryItemView) -> str:
     if item.uncertain_attempt_id:
+        if item.fallback_retry_attempt_id == item.uncertain_attempt_id or item.uncertain_attempt_id.startswith("fallback-"):
+            return ("Prior alternate launch unconfirmed. Check existing terminals, then review "
+                    f"restore-alternate with --retry {item.uncertain_attempt_id} and the alternate launch options.")
         return f"Prior launch unconfirmed. Check existing tabs, then run termrecall restore --retry {item.uncertain_attempt_id}."
     return "Prior launch unconfirmed. Check existing tabs before retrying the restore attempt."
 
@@ -552,6 +816,7 @@ def _restore_from_timestamp(args: argparse.Namespace, stdin: TextIO, stdout: Tex
     try:
         return run_smart_restore(
             stdin, stdout, stderr, select_all=args.all, directory_only=args.directory_only,
+            **({"terminal": args.terminal} if getattr(args, "terminal", None) else {}),
         )
     except KeyboardInterrupt:
         print("restore cancelled; no command was approved", file=stderr)
@@ -716,14 +981,15 @@ def _sessions(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr: T
 
     from termrecall.sessions import truncated_stores
 
-    cands = candidates_from_timestamp(Path.home())
+    project = Path(args.cwd).expanduser().resolve() if args.cwd else None
+    cands = candidates_from_timestamp(Path.home(), **({"project": project} if project else {}))
     for store, kept, found in truncated_stores():
         print(f"note: read the newest {kept} of {found} files in {terminal_text(store)}; older ones are not listed", file=stderr)
     if args.tool:
         cands = [c for c in cands if c.tool.casefold() == args.tool.casefold()]
     if args.cwd:
-        target = os.path.abspath(os.path.expanduser(args.cwd))
-        cands = [c for c in cands if os.path.normpath(c.cwd) == target]
+        targets = {os.path.abspath(os.path.expanduser(args.cwd)), str(project)}
+        cands = [c for c in cands if os.path.normpath(c.cwd) in targets]
     cands = cands[:args.limit]
     if args.json:
         fields = ("tool", "session_id", "cwd", "title", "summary", "first_activity", "last_activity",
@@ -738,7 +1004,8 @@ def _sessions(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr: T
     print(f"{len(cands)} saved {noun}", file=stdout)
     for idx, c in enumerate(cands, 1):
         ago = relative_time(c.last_activity)
-        print(f"  {idx}. {terminal_text(c.tool)}  ·  {ago}  ·  {terminal_text(c.session_id)}", file=stdout)
+        tool = c.tool if c.store == "default" else f"{c.tool} ({c.store})"
+        print(f"  {idx}. {terminal_text(tool)}  ·  {ago}  ·  {terminal_text(c.session_id)}", file=stdout)
         print(f"     {terminal_text(c.cwd)}", file=stdout)
         if preview := clean_preview(c.title or c.summary):
             print(f"     {preview}", file=stdout)
@@ -1254,12 +1521,214 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
             return EXIT_FAILURE
     if args.command == "sessions":
         return _sessions(args, stdin, stdout, stderr)
+    if args.command == "providers":
+        from termrecall.adapters.resume import NATIVE_HISTORY_TOOLS
+        from termrecall.sessions import configured_history
+
+        print("Built-in saved history: " + ", ".join(sorted(NATIVE_HISTORY_TOOLS)), file=stdout)
+        _, providers = configured_history(Path.home())
+        for name, status in providers.items():
+            print(f"  {name} · {status}", file=stdout)
+        return EXIT_OK
+    if args.command == "open-t3-thread":
+        return _open_t3_thread(args.url, stdin, stdout, stderr)
+    if args.command == "attach-tmux":
+        return _attach_tmux(args, stdin, stdout, stderr)
+    if args.command == "tmux-save":
+        from termrecall.lifecycle_fs import ConcurrentLifecycleChange, UnsafeLifecyclePath
+        from termrecall.multiplexers import save_tmux_layout
+        from termrecall.smart_restore import terminal_text
+
+        try:
+            panes = save_tmux_layout(args.socket, Path(args.out))
+        except (OSError, RuntimeError, ValueError, ConcurrentLifecycleChange, UnsafeLifecyclePath) as exc:
+            print(f"error: {terminal_text(str(exc))}", file=stderr)
+            return EXIT_FAILURE
+        print(f"Saved {len(panes)} tmux pane(s) to {terminal_text(args.out)}", file=stdout)
+        return EXIT_OK
+    if args.command == "tmux-recreate":
+        from termrecall.multiplexers import load_tmux_layout, plan_tmux_recreate, recreate_tmux_sessions
+        from termrecall.smart_restore import terminal_text
+
+        if not args.preview and not stdin.isatty():
+            print("Recreating tmux sessions requires interactive approval.", file=stderr)
+            return EXIT_REFUSED
+        try:
+            panes = load_tmux_layout(Path(args.file))
+            plan = plan_tmux_recreate(args.socket, panes)
+            if not plan.argvs:
+                print("No new tmux sessions to recreate.", file=stdout)
+                for reason in plan.skipped:
+                    print(f"  skipped: {terminal_text(reason)}", file=stdout)
+                return EXIT_OK
+            print(f"Planned tmux actions ({len(plan.argvs)}):", file=stdout)
+            for argv in plan.argvs:
+                print("  " + " ".join(terminal_text(part) for part in argv), file=stdout)
+            for reason in plan.skipped:
+                print(f"  skipped: {terminal_text(reason)}", file=stdout)
+            if args.preview:
+                return EXIT_OK
+            print("Create these tmux session(s) as plain shells? [y/N] ", end="", file=stdout, flush=True)
+            if stdin.readline().strip().casefold() not in {"y", "yes"}:
+                return EXIT_REFUSED
+            created = recreate_tmux_sessions(args.socket, panes)
+        except KeyboardInterrupt:
+            return EXIT_REFUSED
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"error: {terminal_text(str(exc))}", file=stderr)
+            return EXIT_FAILURE
+        print(f"Executed {created} tmux creation command(s).", file=stdout)
+        return EXIT_OK
+    if args.command in {"remember-t3-thread", "forget-t3-thread", "t3-threads"}:
+        from termrecall.lifecycle_fs import ConcurrentLifecycleChange, UnsafeLifecyclePath
+        from termrecall.t3_bookmarks import (
+            T3Bookmark, bookmark_path, forget_t3_bookmark, list_t3_bookmarks, remember_t3_bookmark,
+        )
+        from termrecall.t3_reference import parse_t3_thread_link
+
+        try:
+            path = bookmark_path()
+            if args.command == "remember-t3-thread":
+                bookmark = T3Bookmark(parse_t3_thread_link(args.url), args.title)
+                remember_t3_bookmark(path, bookmark)
+                print(f"Saved {bookmark.reference.url}", file=stdout)
+            elif args.command == "forget-t3-thread":
+                reference = parse_t3_thread_link(args.url)
+                if forget_t3_bookmark(path, reference):
+                    print(f"Removed saved link {reference.url}", file=stdout)
+                else:
+                    print("No saved link matches that T3 thread.", file=stdout)
+            else:
+                bookmarks = list_t3_bookmarks(path)
+                if not bookmarks:
+                    print("No T3 thread links saved.", file=stdout)
+                for bookmark in bookmarks:
+                    label = f"{bookmark.title} · " if bookmark.title else ""
+                    print(f"{label}{bookmark.reference.url}", file=stdout)
+        except (OSError, ValueError, UnsafeLifecyclePath, ConcurrentLifecycleChange) as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_FAILURE
+        return EXIT_OK
+    if args.command == "live":
+        return _live(stdout, stderr, list_tabs=True)
+    if args.command == "ttys":
+        from termrecall.tty_inventory import live_tty_sessions
+
+        try:
+            sessions = live_tty_sessions()
+        except (OSError, NotImplementedError) as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_FAILURE
+        print(f"Visible controlling TTY sessions: {len(sessions)} (not tabs or recovery items)", file=stdout)
+        _print_tty_rows(sessions, stdout)
+        return EXIT_OK
+    if args.command == "agents":
+        from termrecall.agent_inventory import live_agent_instances
+        from termrecall.agent_snapshot import (
+            collect_observation, load_observation, observation_path, previous_boot_observation, save_observation,
+        )
+        from termrecall.lifecycle_fs import ConcurrentLifecycleChange, UnsafeLifecyclePath
+        from termrecall.paths import read_boot_id
+
+        if args.process_name and (args.last or args.previous_boot or args.collect or args.watch is not None):
+            print("--process-name is available for live observations and --save", file=stderr)
+            return EXIT_REFUSED
+        if args.watch is not None and not 5 <= args.watch <= 3600:
+            print("--watch interval must be between 5 and 3600 seconds", file=stderr)
+            return EXIT_REFUSED
+        options = {"extra_process_names": args.process_name} if args.process_name else {}
+        try:
+            if args.collect:
+                collect_observation()
+                return EXIT_OK
+            if args.watch is not None:
+                return _watch_agent_observations(args.watch)
+            if args.previous_boot:
+                snapshot = previous_boot_observation()
+                if snapshot is None:
+                    print("No automatic observation from an earlier boot.", file=stdout)
+                    return EXIT_OK
+                instances = snapshot.rows
+                label = f"Last automatic observation from an earlier boot at {snapshot.observed_at.isoformat()} (not live)"
+                label += " — coding-agent process names"
+            elif args.last or args.save:
+                path = observation_path()
+                snapshot = load_observation(path) if args.last else save_observation(path, **options)
+                if snapshot is None:
+                    print("No saved agent observation. Run termrecall agents --save to create one.", file=stdout)
+                    return EXIT_OK
+                instances = snapshot.rows
+                if args.last:
+                    try:
+                        same_boot = snapshot.boot_id == read_boot_id()
+                    except (OSError, ValueError):
+                        boot_label = "boot not verified"
+                    else:
+                        boot_label = "this boot" if same_boot else "different boot"
+                    label = f"Last saved observation at {snapshot.observed_at.isoformat()} ({boot_label}; not live)"
+                else:
+                    label = f"Saved observation at {snapshot.observed_at.isoformat()}"
+            else:
+                instances = live_agent_instances(**options)
+                label = "Live coding-agent process names"
+        except (OSError, NotImplementedError, ConcurrentLifecycleChange, UnsafeLifecyclePath, ValueError) as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_FAILURE
+        print(f"{label}: {len(instances)} (not resumable sessions)", file=stdout)
+        for instance in instances:
+            print(f"  {instance.tool} · PID {instance.pid} · {instance.origin.label} · {instance.attachment}", file=stdout)
+        if args.previous_boot:
+            if snapshot.tty_rows is None:
+                print("Controlling TTY sessions were not recorded in this observation.", file=stdout)
+            else:
+                print(f"Controlling TTY sessions observed then: {len(snapshot.tty_rows)} "
+                      "(host unknown; not tabs or recovery items)", file=stdout)
+                _print_tty_rows(snapshot.tty_rows, stdout)
+        return EXIT_OK
     if args.command == "gui":
         if args.print_launcher:
             return _print_gui_launcher(stdout, stderr)
         from termrecall.gui import run_gui
 
-        return run_gui(workspace_first=args.workspace)
+        modes = {"workspace_first": args.workspace, "live_first": args.live}
+        if args.previous_boot:
+            modes["previous_first"] = True
+        if args.ttys:
+            modes["tty_first"] = True
+        return run_gui(**modes)
+    if args.command == "zsh-hook-path":
+        from termrecall.lifecycle_integrations import stable_installed_path
+
+        print(stable_installed_path(Path(__file__).resolve().parent / "data/zsh/termrecall.zsh"), file=stdout)
+        return EXIT_OK
+    if args.command == "launchd-plist-path":
+        from termrecall.lifecycle_integrations import stable_installed_path
+
+        print(stable_installed_path(
+            Path(__file__).resolve().parent / "data/launchd/io.github.ayushparkara.termrecall.agents.plist"
+        ), file=stdout)
+        return EXIT_OK
+    if args.command == "launchd-plist":
+        from xml.sax.saxutils import escape as xml_escape
+
+        executable = args.executable or shutil.which("termrecall")
+        if (
+            not executable
+            or not os.path.isabs(executable)
+            or any(ord(char) < 32 or ord(char) == 127 for char in executable)
+        ):
+            print("error: provide an absolute path to termrecall via --executable", file=stderr)
+            return EXIT_FAILURE
+        template = (
+            Path(__file__).resolve().parent / "data/launchd/io.github.ayushparkara.termrecall.agents.plist"
+        ).read_text(encoding="utf-8")
+        stdout.write(template.replace("__TERMRECALL_BIN__", xml_escape(executable)))
+        return EXIT_OK
+    if args.command == "omp-extension-path":
+        from termrecall.omp_capture import extension_path
+
+        print(extension_path(), file=stdout)
+        return EXIT_OK
     if args.command == "pi-extension-path":
         from termrecall.pi_capture import extension_path
 
@@ -1277,6 +1746,11 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         print(hook_command(), file=stdout)
         return EXIT_OK
     if args.command == "restore":
+        if args.terminal and args.backend == "capture":
+            print("--terminal is available for saved history; use restore-preview for captured items", file=stderr)
+            return EXIT_REFUSED
+        if args.terminal:
+            return _restore_from_timestamp(args, stdin, stdout, stderr)
         if args.backend == "timestamp":
             return _restore_from_timestamp(args, stdin, stdout, stderr)
         if tuple(argv) == ("restore",):
@@ -1304,6 +1778,10 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         return EXIT_WARNING if response.workspace_id is None or response.diagnostics else EXIT_OK
     if args.command == "restore":
         return _restore(args, client, stdin, stdout, stderr)
+    if args.command == "restore-preview":
+        return _restore_preview(args, client, stdout, stderr)
+    if args.command == "restore-alternate":
+        return _restore_alternate(args, client, stdin, stdout, stderr)
     if args.command == "discard":
         return _discard(args, client, stdin, stdout, stderr)
     return EXIT_FAILURE

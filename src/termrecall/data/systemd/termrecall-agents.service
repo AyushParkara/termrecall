@@ -1,0 +1,10 @@
+[Unit]
+Description=Save a local TermRecall agent and TTY observation
+PartOf=termrecall-agents.timer
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/termrecall agents --collect
+TimeoutStartSec=20s
+NoNewPrivileges=yes
+UMask=0077

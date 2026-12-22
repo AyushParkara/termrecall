@@ -8,6 +8,8 @@ from pathlib import PurePosixPath
 import re
 from typing import Any
 
+from termrecall.tabmeta import sanitize_profile, sanitize_title
+
 SCHEMA_VERSION = 1
 MAX_COMMAND_CHARS = 3_072
 MAX_PATH_CHARS = 768
@@ -104,6 +106,11 @@ class PiBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class OmpBinding(PiBinding):
+    """An OMP transcript reference; its profile is derived from its store path."""
+
+
+@dataclass(frozen=True, slots=True)
 class CodexBinding:
     session_id: str
     session_file: str
@@ -143,8 +150,24 @@ class ShellRecord:
     pi_binding: PiBinding | None = None
     placement: TerminalPlacement | None = None
     codex_binding: CodexBinding | None = None
+    omp_binding: OmpBinding | None = None
+    shell_kind: str | None = None
+    title: str | None = None
+    profile: str | None = None
 
     def __post_init__(self) -> None:
+        if self.title is not None and sanitize_title(self.title) != self.title:
+            raise ValueError("invalid tab title")
+        if self.profile is not None and sanitize_profile(self.profile) != self.profile:
+            raise ValueError("invalid terminal profile")
+        if self.shell_kind not in (None, "zsh"):
+            raise ValueError("unsupported captured shell kind")
+        if self.omp_binding is not None and (
+            not isinstance(self.omp_binding, OmpBinding) or self.pi_binding is not None
+            or self.codex_binding is not None or self.command is None
+            or not self.command.active or self.termination is not None
+        ):
+            raise ValueError("OMP binding requires an active command")
         if self.placement is not None and not isinstance(self.placement, TerminalPlacement):
             raise ValueError("invalid terminal placement")
         if self.pi_binding is not None and (
@@ -183,6 +206,7 @@ class RestoreAttempt:
     outcomes: Sequence[Outcome]
     resume_choices: ResumeChoices = ()
     pending: bool = False
+    fallback: bool = False
 
     def __post_init__(self) -> None:
         _require_bounded_string(self.attempt_id, "attempt_id", MAX_ID_CHARS)
@@ -212,6 +236,10 @@ class RestoreAttempt:
         if any(outcome.item_id not in selected_set for outcome in outcomes):
             raise ValueError("outcome item must be selected")
         _require_unique((outcome.item_id for outcome in outcomes), "outcome item ID")
+        if type(self.fallback) is not bool or (
+            self.fallback and (len(selected) != 1 or approved != selected or self.resume_choices)
+        ):
+            raise ValueError("invalid fallback restore attempt")
         if not isinstance(self.pending, bool) or (
             self.pending and (
                 not selected_set
@@ -439,6 +467,7 @@ def _shell_to_dict(shell: ShellRecord) -> dict[str, object]:
     return {
         **({"pi_binding": {"session_id": shell.pi_binding.session_id, "session_file": shell.pi_binding.session_file}} if shell.pi_binding else {}),
         **({"codex_binding": {"session_id": shell.codex_binding.session_id, "session_file": shell.codex_binding.session_file}} if shell.codex_binding else {}),
+        **({"omp_binding": {"session_id": shell.omp_binding.session_id, "session_file": shell.omp_binding.session_file}} if shell.omp_binding else {}),
         "shell_id": shell.shell_id,
         "identity": _identity_to_dict(shell.identity),
         "adapter": shell.adapter,
@@ -446,6 +475,9 @@ def _shell_to_dict(shell: ShellRecord) -> dict[str, object]:
         "last_sequence": shell.last_sequence,
         "command": None if shell.command is None else _command_to_dict(shell.command),
         "termination": None if shell.termination is None else shell.termination.value,
+        **({"title": shell.title} if shell.title is not None else {}),
+        **({"profile": shell.profile} if shell.profile is not None else {}),
+        **({"shell_kind": shell.shell_kind} if shell.shell_kind is not None else {}),
         **({"placement": {"window_id": shell.placement.window_id, "tab_index": shell.placement.tab_index}}
            if shell.placement else {}),
     }
@@ -453,6 +485,7 @@ def _shell_to_dict(shell: ShellRecord) -> dict[str, object]:
 
 def _shell_from_dict(value: object) -> ShellRecord:
     payload = dict(_mapping(value, "shell"))
+    shell_kind = _string(payload.pop("shell_kind"), "shell_kind") if "shell_kind" in payload else None
     placement = None
     if "placement" in payload:
         raw_placement = _mapping(payload.pop("placement"), "placement")
@@ -462,6 +495,11 @@ def _shell_from_dict(value: object) -> ShellRecord:
             _integer(raw_placement["tab_index"], "tab_index"),
         )
     binding = None
+    omp_binding = None
+    if "omp_binding" in payload:
+        omp = _mapping(payload.pop("omp_binding"), "omp_binding")
+        _require_exact_keys(omp, {"session_id", "session_file"}, "omp_binding")
+        omp_binding = OmpBinding(_string(omp["session_id"], "session_id"), _string(omp["session_file"], "session_file"))
     codex_binding = None
     if "codex_binding" in payload:
         codex = _mapping(payload.pop("codex_binding"), "codex_binding")
@@ -473,6 +511,10 @@ def _shell_from_dict(value: object) -> ShellRecord:
         raw = _mapping(payload.pop("pi_binding"), "pi_binding")
         _require_exact_keys(raw, {"session_id", "session_file"}, "pi_binding")
         binding = PiBinding(_string(raw["session_id"], "session_id"), _string(raw["session_file"], "session_file"))
+    # Records written before tab metadata existed have neither key. Stored
+    # text is validated so a hand-edited file cannot inject control text.
+    title = sanitize_title(payload.pop("title", None))
+    profile = sanitize_profile(payload.pop("profile", None))
     _require_exact_keys(
         payload,
         {"shell_id", "identity", "adapter", "cwd", "last_sequence", "command", "termination"},
@@ -499,6 +541,10 @@ def _shell_from_dict(value: object) -> ShellRecord:
         binding,
         placement,
         codex_binding,
+        omp_binding,
+        shell_kind,
+        title,
+        profile,
     )
 
 
@@ -527,6 +573,7 @@ def _attempt_to_dict(attempt: RestoreAttempt) -> dict[str, object]:
         "outcomes": [_outcome_to_dict(outcome) for outcome in attempt.outcomes],
         **({"resume_choices": dict(attempt.resume_choices)} if attempt.resume_choices else {}),
         **({"pending": True} if attempt.pending else {}),
+        **({"fallback": True} if attempt.fallback else {}),
     }
 
 
@@ -534,6 +581,7 @@ def _attempt_from_dict(value: object) -> RestoreAttempt:
     payload = dict(_mapping(value, "restore attempt"))
     choices = _mapping(payload.pop("resume_choices", {}), "resume choices")
     pending = payload.pop("pending", False)
+    fallback = payload.pop("fallback", False)
     _require_exact_keys(
         payload,
         {"attempt_id", "workspace_id", "selected_item_ids", "approved_item_ids", "outcomes"},
@@ -558,6 +606,7 @@ def _attempt_from_dict(value: object) -> RestoreAttempt:
         tuple(_outcome_from_dict(item) for item in outcome_values),
         validate_resume_choices(choices, approved_item_ids),
         pending,
+        fallback,
     )
 
 

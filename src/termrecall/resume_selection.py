@@ -18,7 +18,7 @@ def resume_catalog(tool: str, cwd: Path, home: Path) -> dict[str, SessionRecord]
     if tool not in NATIVE_HISTORY_TOOLS:
         return {}
     try:
-        records = list_sessions(tool, home=lambda: home, env=os.environ)
+        records = list_sessions(tool, home=lambda: home, env=os.environ, project=cwd)
     except (OSError, ValueError):
         return {}
     choices: dict[str, SessionRecord] = {}
@@ -35,7 +35,7 @@ def resume_options(tool: str, cwd: Path, home: Path) -> dict[str, RestoreCandida
     """Resolve eligible launch plans from the same catalog used for previews."""
     choices: dict[str, RestoreCandidate] = {}
     for token, record in resume_catalog(tool, cwd, home).items():
-        candidate = _candidate_from_record(record, source="timestamp")
+        candidate = _candidate_from_record(record, source="timestamp", home=home, env=os.environ)
         if candidate.resume_command:
             choices[token] = candidate
     return choices

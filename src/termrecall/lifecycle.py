@@ -651,7 +651,6 @@ def _execute_setup_locked(
     install_id = (prior.install_id if prior is not None else None) or f"install-{secrets.token_hex(8)}"
     stage_path = paths.generations / f".stage-{generation_id}"
     generation_path: Path | None = None
-    committed = False
 
     try:
         ensure_parent_directory(paths.command_links[0], uid)
@@ -715,60 +714,14 @@ def _execute_setup_locked(
         paths.manifest.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(paths.manifest, manifest_to_bytes(manifest), 0o600, uid)
         injector(FailurePoint.AFTER_MANIFEST)
-        committed = True
-    except _InjectedFailure:
-        if committed:
-            # postcommit-style failure after commit is handled below
-            pass
-        else:
-            return _rollback_setup(
-                paths, before_current, before_links, before_manifest,
-                integration_plan, generation_path, stage_path, uid, injector,
-            )
     except Exception:
         return _rollback_setup(
             paths, before_current, before_links, before_manifest,
             integration_plan, generation_path, stage_path, uid, injector,
         )
 
-    if not committed:
-        # an injected precommit failure already returned via the except branch
-        return _rollback_setup(
-            paths, before_current, before_links, before_manifest,
-            integration_plan, generation_path, stage_path, uid, injector,
-        )
-
-    # 12. postcommit: superseded-generation cleanup
-    try:
-        injector(DURING_POSTCOMMIT_CLEANUP)
-        _cleanup_superseded_generations(paths, generation_id, prior, uid)
-    except _InjectedFailure:
-        return LifecycleExit.WARNING
-    except Exception:
-        return LifecycleExit.WARNING
+    # Running processes may still reopen resources by their old absolute paths.
     return LifecycleExit.OK
-
-
-def _cleanup_superseded_generations(
-    paths: LifecyclePaths, current_generation_id: str, prior: InstallManifest | None, uid: int
-) -> None:
-    if not paths.generations.exists():
-        return
-    for entry in paths.generations.iterdir():
-        if entry.name == current_generation_id or entry.name.startswith("."):
-            continue
-        marker_path = entry / MARKER_NAME
-        if not marker_path.exists():
-            continue
-        try:
-            raw = marker_path.read_bytes()
-            value = json.loads(raw.decode("utf-8"))
-            gen_id = value.get("generation_id") if isinstance(value, dict) else None
-            marker = MarkerIdentity(str(marker_path), hashlib.sha256(raw).hexdigest(), 0o600)
-            if gen_id and gen_id != current_generation_id:
-                verified_delete_generation(entry, marker, uid)
-        except Exception:
-            continue
 
 
 # ---------------------------------------------------------------------------

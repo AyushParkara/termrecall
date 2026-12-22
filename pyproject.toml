@@ -5,15 +5,25 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "termrecall"
 version = "0.1.0"
-description = "Reopen saved coding conversations and captured terminal workspaces on Linux."
+description = "Search local AI coding sessions and restore terminal workspaces on Linux and macOS."
 requires-python = ">=3.12"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE", "THIRD_PARTY.md"]
 readme = "README.md"
 dependencies = []
+keywords = ["terminal", "session-restore", "linux", "macos", "coding-agents", "codex", "claude-code", "opencode"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Terminals",
+]
 
 [project.urls]
 Repository = "https://github.com/AyushParkara/termrecall"
+Changelog = "https://github.com/AyushParkara/termrecall/releases"
+Issues = "https://github.com/AyushParkara/termrecall/issues"
 
 [project.scripts]
 termrecall = "termrecall.cli:main"
@@ -21,4 +31,4 @@ termrecall-bridge = "termrecall.bridge:bridge_main"
 termrecall-nonblock = "termrecall.bridge:nonblock_helper_main"
 
 [tool.setuptools.package-data]
-termrecall = ["data/bash/*.bash", "data/codex/*.py", "data/kitty/*.py", "data/pi/*.js", "data/xdg/*.desktop", "libexec/termrecall-nonblock"]
+termrecall = ["data/bash/*.bash", "data/codex/*.py", "data/kitty/*.py", "data/launchd/*.plist", "data/pi/*.js", "data/systemd/*.service", "data/systemd/*.timer", "data/xdg/*.desktop", "data/zsh/*.zsh", "libexec/termrecall-nonblock", "libexec/termrecall-darwin-process"]
