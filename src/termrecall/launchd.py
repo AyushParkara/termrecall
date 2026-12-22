@@ -328,20 +328,12 @@ def _unlink_plist(path: Path, uid: int) -> None:
 
 
 def _prune_empty_agents_dir(home: Path, uid: int) -> bool:
-    directory = agents_dir(home)
-    try:
-        metadata = _lstat(directory)
-    except OSError:
-        return False
-    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != uid:
-        return False
-    try:
-        if os.listdir(directory):
-            return False
-        os.rmdir(directory)
-    except OSError:
-        return False
-    return True
+    """Deprecated: removal must never delete a directory TermRecall did not create.
+
+    Kept only so external callers fail loudly instead of silently changing
+    behaviour; ``remove`` no longer calls it.
+    """
+    raise LaunchdError("removing the LaunchAgents directory is not supported")
 
 
 # ---------------------------------------------------------------------------
@@ -511,7 +503,7 @@ def remove(
     runner: Runner | None = None,
     dry_run: bool = False,
 ) -> LaunchdResult:
-    """Remove only the plist this module wrote, plus an emptied directory."""
+    """Remove only the plist this module wrote; the agent directory is never removed."""
     owner = _uid(uid)
     active = _platform() if platform is None else platform
     path = plist_path(home)
@@ -522,7 +514,5 @@ def remove(
         return LaunchdResult("remove", path, False, (f"would remove the TermRecall LaunchAgent at {path}",))
     _unlink_plist(path, owner)
     messages = [f"Removed the TermRecall LaunchAgent at {path}"]
-    if _prune_empty_agents_dir(home, owner):
-        messages.append(f"Removed the emptied {agents_dir(home)} directory")
     warnings = _bootout(path, owner, active, runner)
     return LaunchdResult("remove", path, True, tuple(messages), warnings)

@@ -261,10 +261,27 @@ class LaunchdRegistrationTests(unittest.TestCase):
         self.assertTrue(sibling.is_file())
         self.assertTrue(self.path.parent.is_dir())
 
-    def test_remove_prunes_only_an_emptied_directory(self):
+    def test_remove_keeps_a_pre_existing_empty_directory(self):
+        # TermRecall must only ever delete what it created: a directory that
+        # already existed (even an empty one) survives removal.
+        agents = self.home / "Library" / "LaunchAgents"
+        _private_dir(agents)
+        launchd.install(self.home, str(self.executable), platform="darwin", runner=self.runner)
+        result = launchd.remove(self.home, platform="darwin", runner=self.runner)
+        self.assertTrue(result.changed)
+        self.assertFalse(self.path.exists())
+        self.assertTrue(agents.is_dir())
+        self.assertEqual(list(agents.iterdir()), [])
+        self.assertNotIn("directory", " ".join(result.messages).lower())
+
+    def test_remove_keeps_the_directory_it_created(self):
         launchd.install(self.home, str(self.executable), platform="darwin", runner=self.runner)
         launchd.remove(self.home, platform="darwin", runner=self.runner)
-        self.assertFalse((self.home / "Library" / "LaunchAgents").exists())
+        self.assertTrue((self.home / "Library" / "LaunchAgents").is_dir())
+
+    def test_pruning_the_agents_directory_is_refused(self):
+        with self.assertRaises(launchd.LaunchdError):
+            launchd._prune_empty_agents_dir(self.home, 1000)
 
     def test_remove_refuses_an_unrelated_file(self):
         _private_dir(self.path.parent)
