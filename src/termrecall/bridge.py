@@ -162,6 +162,8 @@ class Bridge:
             request["cwd"] = event.cwd
         elif event.event_type is EventType.COMMAND_STARTED:
             request.update(command_sequence=event.command_sequence, command=event.command)
+            if event.argv is not None:
+                request["argv"] = list(event.argv)
         elif event.event_type is EventType.COMMAND_FINISHED:
             request.update(command_sequence=event.command_sequence, exit_status=event.exit_status)
         elif event.event_type is EventType.TAB_META:

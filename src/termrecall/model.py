@@ -18,6 +18,9 @@ MAX_ERROR_MESSAGE_CHARS = 96
 MAX_OUTCOME_MESSAGE_CHARS = 160
 MAX_DIAGNOSTIC_CHARS = 160
 MAX_ITEMS = 256
+# A replayed command is a single simple command; a captured argv longer than
+# this is refused rather than truncated.
+MAX_ARGV_ITEMS = 64
 ResumeChoices = tuple[tuple[str, str], ...]
 
 
@@ -71,6 +74,9 @@ class CommandRecord:
     executable: str | None
     disposition: CommandDisposition
     active: bool
+    # The exact words the capturing shell executed, when it could prove them.
+    # ``None`` means no argv was recorded, never "derive one later".
+    argv: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         _require_non_negative_integer(self.sequence, "command sequence")
@@ -87,6 +93,24 @@ class CommandRecord:
                 raise ValueError("completed command cannot be replayable")
             if self.executable is None:
                 raise ValueError("active replayable command requires executable body")
+        if self.argv is not None:
+            argv = tuple(self.argv)
+            object.__setattr__(self, "argv", argv)
+            if self.disposition is CommandDisposition.REDACTED:
+                raise ValueError("a redacted command never carries argv")
+            if not argv:
+                raise ValueError("recorded argv must not be empty")
+            if len(argv) > MAX_ARGV_ITEMS:
+                raise ValueError(f"recorded argv exceeds maximum items {MAX_ARGV_ITEMS}")
+            for word in argv:
+                _require_bounded_string(word, "argv word", MAX_COMMAND_CHARS)
+                if any(
+                    ord(character) < 0x20 or ord(character) == 0x7F
+                    for character in word
+                ):
+                    raise ValueError("argv word contains control characters")
+            if not argv[0]:
+                raise ValueError("argv executable word must not be empty")
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,6 +455,7 @@ def _command_to_dict(command: CommandRecord) -> dict[str, object]:
         "executable": command.executable,
         "disposition": command.disposition.value,
         "active": command.active,
+        **({"argv": list(command.argv)} if command.argv is not None else {}),
     }
 
 
@@ -438,7 +463,8 @@ def _command_from_dict(value: object) -> CommandRecord:
     payload = _mapping(value, "command")
     _require_exact_keys(
         payload,
-        {"sequence", "display", "executable", "disposition", "active"},
+        {"sequence", "display", "executable", "disposition", "active"}
+        | ({"argv"} if "argv" in payload else set()),
         "command",
     )
     display = _bounded_string(payload["display"], "display", MAX_COMMAND_CHARS)
@@ -454,12 +480,21 @@ def _command_from_dict(value: object) -> CommandRecord:
     disposition = _enum(disposition_text, CommandDisposition, "command disposition")
     if disposition is CommandDisposition.REDACTED:
         _require_bounded_string(display, "display", MAX_DIAGNOSTIC_CHARS)
+    argv = None
+    if "argv" in payload:
+        raw_argv = payload["argv"]
+        if not isinstance(raw_argv, list) or len(raw_argv) > MAX_ARGV_ITEMS:
+            raise ValueError("invalid command argv")
+        argv = tuple(
+            _bounded_string(word, "argv word", MAX_COMMAND_CHARS) for word in raw_argv
+        )
     return CommandRecord(
         _integer(payload["sequence"], "command sequence"),
         display,
         executable,
         disposition,
         _boolean(payload["active"], "active"),
+        argv,
     )
 
 

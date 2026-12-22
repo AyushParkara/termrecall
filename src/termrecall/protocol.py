@@ -16,6 +16,7 @@ from termrecall.tabmeta import MAX_PROFILE_CHARS, MAX_TITLE_CHARS, sanitize_prof
 from termrecall.model import (
     CommandDisposition,
     CommandRecord,
+    MAX_ARGV_ITEMS,
     OutcomeKind,
     ProcessIdentity,
     CodexBinding,
@@ -25,6 +26,7 @@ from termrecall.model import (
     RestorationLevel,
     validate_resume_choices,
 )
+from termrecall.zsh_argv import REVIEWABLE_ARGV_WORD_RE
 
 SCHEMA_VERSION = 1
 MAX_MESSAGE_BYTES = 16_384
@@ -218,6 +220,7 @@ class LocalEvent:
     exit_status: int | None = None
     title: str | None = None
     profile: str | None = None
+    argv: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,6 +246,7 @@ class EventRequest:
     exit_status: int | None = None
     title: str | None = None
     profile: str | None = None
+    argv: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,6 +388,10 @@ class RecoveryItemView:
     fallback_retry_attempt_id: str | None = None
     title: str = ""
     profile: str = ""
+    # The exact words an approved replay would execute, when the capturing
+    # shell recorded them.  Never a key named "argv": responses may not carry
+    # raw command payloads.
+    replay_argv: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -656,7 +664,8 @@ def _local_decoder(payload: dict[str, object]) -> LocalEvent:
         EventType.PROMPT_READY: {"cwd"}, EventType.CWD_CHANGED: {"cwd"},
         EventType.EXPLICIT_EXIT: set(), EventType.TAB_META: {"title", "profile"},
     }[event_type]
-    _exact(payload, base | extra, "local event")
+    optional = {"argv"} if event_type is EventType.COMMAND_STARTED else set()
+    _exact(payload, base | extra | (set(payload) & optional), "local event")
     return LocalEvent(
         event_type, _id(payload["shell_id"], "shell_id", shell=True),
         _absolute(payload["cwd"], "cwd") if "cwd" in extra else None,
@@ -665,6 +674,7 @@ def _local_decoder(payload: dict[str, object]) -> LocalEvent:
         _integer(payload["exit_status"], "exit_status", 0, 255) if "exit_status" in extra else None,
         _wire_title(payload["title"]) if "title" in extra else None,
         _wire_profile(payload["profile"]) if "profile" in extra else None,
+        _argv(payload["argv"]) if "argv" in payload else None,
     )
 
 
@@ -677,6 +687,28 @@ def _wire_profile(value: object) -> str | None:
     return sanitize_profile(_string(value, "profile", MAX_PROFILE_CHARS * 4))
 
 
+def _argv(value: object) -> tuple[str, ...]:
+    """Validate a recorded argv exactly as the capturing shell reported it."""
+    if not isinstance(value, list) or not value or len(value) > MAX_ARGV_ITEMS:
+        raise ValueError("invalid argv")
+    words = tuple(_string(word, "argv word", MAX_COMMAND_CHARS) for word in value)
+    if not words[0]:
+        raise ValueError("invalid argv")
+    return words
+
+
+def _replay_argv(value: object) -> tuple[str, ...]:
+    """Validate the reviewed argv words a restore preview may display."""
+    if not isinstance(value, list) or len(value) > MAX_ARGV_ITEMS:
+        raise ValueError("invalid replay argv")
+    words = tuple(_string(word, "replay argv word", MAX_DIAGNOSTIC_CHARS) for word in value)
+    if any(REVIEWABLE_ARGV_WORD_RE.fullmatch(word) is None for word in words):
+        raise ValueError("invalid replay argv word")
+    if words and not words[0]:
+        raise ValueError("invalid replay argv word")
+    return words
+
+
 def decode_local_frame(raw: bytes) -> LocalEvent:
     return _local_decoder(_decode_json_line(raw, MAX_LOCAL_FRAME_BYTES, "local frame"))
 
@@ -686,7 +718,10 @@ def encode_local_frame(event: LocalEvent) -> bytes:
         raise ValueError("unsupported local event")
     payload: dict[str, object] = {"schema_version": 1, "type": event.event_type.value, "shell_id": event.shell_id}
     if event.event_type in (EventType.PROMPT_READY, EventType.CWD_CHANGED): payload["cwd"] = event.cwd
-    elif event.event_type is EventType.COMMAND_STARTED: payload.update(command_sequence=event.command_sequence, command=event.command)
+    elif event.event_type is EventType.COMMAND_STARTED:
+        payload.update(command_sequence=event.command_sequence, command=event.command)
+        if event.argv is not None:
+            payload["argv"] = list(event.argv)
     elif event.event_type is EventType.COMMAND_FINISHED: payload.update(command_sequence=event.command_sequence, exit_status=event.exit_status)
     elif event.event_type is EventType.TAB_META: payload.update(title=event.title or "", profile=event.profile or "")
     raw = _encode_json_line(payload, MAX_LOCAL_FRAME_BYTES, "local frame")
@@ -735,8 +770,9 @@ def _codex_session(payload: dict[str, object]) -> ServiceRequest:
 def _event(payload: dict[str, object], operation: Operation) -> ServiceRequest:
     common = {"schema_version", "operation", "shell_id", "capability", "identity", "sequence"}
     extra = {Operation.COMMAND_STARTED: {"command_sequence", "command"}, Operation.COMMAND_FINISHED: {"command_sequence", "exit_status"}, Operation.PROMPT_READY: {"cwd"}, Operation.CWD_CHANGED: {"cwd"}, Operation.EXPLICIT_EXIT: set(), Operation.TAB_META: {"title", "profile"}}[operation]
-    _exact(payload, common | extra, "event request")
-    return EventRequest(operation, _id(payload["shell_id"], "shell_id", shell=True), _capability(payload["capability"]), _identity(payload["identity"]), _integer(payload["sequence"], "sequence", 1), _absolute(payload["cwd"], "cwd") if "cwd" in extra else None, _integer(payload["command_sequence"], "command_sequence", 1) if "command_sequence" in extra else None, _string(payload["command"], "command", MAX_COMMAND_CHARS, empty=False) if "command" in extra else None, _integer(payload["exit_status"], "exit_status", 0, 255) if "exit_status" in extra else None, _wire_title(payload["title"]) if "title" in extra else None, _wire_profile(payload["profile"]) if "profile" in extra else None)
+    optional = {"argv"} if operation is Operation.COMMAND_STARTED else set()
+    _exact(payload, common | extra | (set(payload) & optional), "event request")
+    return EventRequest(operation, _id(payload["shell_id"], "shell_id", shell=True), _capability(payload["capability"]), _identity(payload["identity"]), _integer(payload["sequence"], "sequence", 1), _absolute(payload["cwd"], "cwd") if "cwd" in extra else None, _integer(payload["command_sequence"], "command_sequence", 1) if "command_sequence" in extra else None, _string(payload["command"], "command", MAX_COMMAND_CHARS, empty=False) if "command" in extra else None, _integer(payload["exit_status"], "exit_status", 0, 255) if "exit_status" in extra else None, _wire_title(payload["title"]) if "title" in extra else None, _wire_profile(payload["profile"]) if "profile" in extra else None, _argv(payload["argv"]) if "argv" in payload else None)
 
 
 def _control(payload: dict[str, object], cls: type[StatusRequest] | type[SnapshotRequest] | type[RestoreListRequest]) -> ServiceRequest:
@@ -874,7 +910,10 @@ def _request_to_dict(request: ServiceRequest) -> dict[str, object]:
     elif isinstance(request, EventRequest):
         base.update(operation=request.operation.value, shell_id=request.shell_id, capability=request.capability, identity=_identity_dict(request.identity), sequence=request.sequence)
         if request.operation in (Operation.PROMPT_READY, Operation.CWD_CHANGED): base["cwd"] = request.cwd
-        elif request.operation is Operation.COMMAND_STARTED: base.update(command_sequence=request.command_sequence, command=request.command)
+        elif request.operation is Operation.COMMAND_STARTED:
+            base.update(command_sequence=request.command_sequence, command=request.command)
+            if request.argv is not None:
+                base["argv"] = list(request.argv)
         elif request.operation is Operation.COMMAND_FINISHED: base.update(command_sequence=request.command_sequence, exit_status=request.exit_status)
         elif request.operation is Operation.TAB_META: base.update(title=request.title or "", profile=request.profile or "")
     elif isinstance(request, StatusRequest): base["operation"] = "status"
@@ -929,7 +968,7 @@ def _item(value: object) -> RecoveryItemView:
     keys = {"item_id", "shell_id", "reason", "level", "directory", "directory_warning", "replay_display", "replay_eligible", "resume_command", "resume_summary", "resume_session_count"}
     keys.update(set(value) & {
         "agent_tool", "bound_session_id", "retry_resume_key", "launch_uncertain", "uncertain_attempt_id",
-        "fallback_retry_attempt_id", "title", "profile",
+        "fallback_retry_attempt_id", "title", "profile", "replay_argv",
     })
     _exact(value, keys, "item")
     warning = value["directory_warning"]; display = value["replay_display"]
@@ -956,6 +995,7 @@ def _item(value: object) -> RecoveryItemView:
         if "fallback_retry_attempt_id" in value else None,
         _wire_title(value.get("title", "")) or "",
         _wire_profile(value.get("profile", "")) or "",
+        _replay_argv(value.get("replay_argv", [])),
     )
 
 
@@ -1142,7 +1182,7 @@ def _item_dict(item: RecoveryItemView) -> dict[str, object]:
         raise ValueError("directory_warning lacks safe external provenance")
     if item.replay_display is not None and not isinstance(item.replay_display, RedactedDisplay):
         raise ValueError("replay_display lacks classifier provenance")
-    payload = {"item_id": item.item_id, "shell_id": item.shell_id, "reason": item.reason.value, "level": item.level.value, "directory": item.directory, "directory_warning": None if item.directory_warning is None else item.directory_warning.value, "replay_display": None if item.replay_display is None else item.replay_display.value, "replay_eligible": item.replay_eligible, "resume_command": item.resume_command, "resume_summary": item.resume_summary, "resume_session_count": item.resume_session_count, **({"bound_session_id": item.bound_session_id} if item.bound_session_id else {}), **({"agent_tool": item.agent_tool} if item.agent_tool else {}), **({"retry_resume_key": item.retry_resume_key} if item.retry_resume_key else {}), **({"launch_uncertain": True} if item.launch_uncertain else {}), **({"uncertain_attempt_id": item.uncertain_attempt_id} if item.uncertain_attempt_id is not None else {})}
+    payload = {"item_id": item.item_id, "shell_id": item.shell_id, "reason": item.reason.value, "level": item.level.value, "directory": item.directory, "directory_warning": None if item.directory_warning is None else item.directory_warning.value, "replay_display": None if item.replay_display is None else item.replay_display.value, "replay_eligible": item.replay_eligible, "resume_command": item.resume_command, "resume_summary": item.resume_summary, "resume_session_count": item.resume_session_count, **({"bound_session_id": item.bound_session_id} if item.bound_session_id else {}), **({"agent_tool": item.agent_tool} if item.agent_tool else {}), **({"retry_resume_key": item.retry_resume_key} if item.retry_resume_key else {}), **({"launch_uncertain": True} if item.launch_uncertain else {}), **({"uncertain_attempt_id": item.uncertain_attempt_id} if item.uncertain_attempt_id is not None else {}), **({"replay_argv": list(item.replay_argv)} if item.replay_argv else {})}
     if item.title:
         payload["title"] = item.title
     if item.profile:

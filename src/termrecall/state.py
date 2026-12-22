@@ -10,9 +10,12 @@ from types import MappingProxyType
 
 from termrecall.adapters.registry import SUPPORTED_ADAPTERS
 from termrecall.classifier import _parse_one_simple_command, classify_command
-from termrecall.model import ProcessIdentity, ShellRecord, Snapshot, TerminationKind
+from termrecall.model import (
+    CommandDisposition, ProcessIdentity, ShellRecord, Snapshot, TerminationKind,
+)
 from termrecall.tabmeta import sanitize_profile, sanitize_title
 from termrecall.protocol import CodexSessionRequest, EventRequest, Operation, PiSessionRequest, RegisterRequest
+from termrecall.zsh_argv import ZshArgvError, verify_zsh_argv
 
 _CAPABILITY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 
@@ -226,6 +229,23 @@ def bind_codex_session(state: EngineState, request: CodexSessionRequest) -> Engi
     return EngineState(snapshot, state.registrations, generation)
 
 
+def _recorded_argv(shell: ShellRecord, request: EventRequest, command) -> tuple[str, ...] | None:
+    """Accept a captured argv only from a Zsh shell that can prove it.
+
+    The argv is re-derived from the recorded text and must match the words the
+    shell reported, so a mismatching or ambiguous capture records no argv at
+    all rather than one that would replay something the user never reviewed.
+    """
+    if request.argv is None or shell.shell_kind != "zsh":
+        return None
+    if command.disposition is not CommandDisposition.REPLAYABLE or not command.active:
+        return None
+    try:
+        return verify_zsh_argv(request.command or "", request.argv)
+    except ZshArgvError:
+        return None
+
+
 def _reduce_shell(
     shell: ShellRecord, registration: Registration, request: EventRequest
 ) -> ShellRecord:
@@ -235,6 +255,9 @@ def _reduce_shell(
         if request.command_sequence <= registration.last_command_sequence:
             raise ValueError("command sequence rejected")
         command = classify_command(request.command, request.command_sequence).record
+        argv = _recorded_argv(shell, request, command)
+        if argv is not None:
+            command = replace(command, argv=argv)
         return replace(shell, command=command, pi_binding=None, codex_binding=None, omp_binding=None)
 
     if request.operation is Operation.COMMAND_FINISHED:

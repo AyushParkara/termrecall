@@ -11,7 +11,7 @@ import stat
 from collections.abc import Callable, Set as AbstractSet, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from termrecall.adapters.base import LaunchAction, LaunchItem, TerminalAdapter
 from termrecall.adapters.registry import SUPPORTED_ADAPTERS
@@ -36,11 +36,15 @@ from termrecall.model import (
 from termrecall.processes import ProcessProbe, ProcessStatus
 from termrecall.protocol import RedactedDisplay, SafeExternalText
 from termrecall.resume_selection import resume_options
+from termrecall.zsh_argv import ZshArgvError, reviewable_argv, verify_zsh_argv
 
 
 def captured_agent_tool(command: CommandRecord | None) -> str:
     if command is None or not command.active:
         return ""
+    if command.argv:
+        name = PurePosixPath(command.argv[0]).name.lower()
+        return name if name in NATIVE_HISTORY_TOOLS else ""
     try:
         name = _parse_one_simple_command(command.executable or command.display).executable
     except ValueError:
@@ -76,6 +80,28 @@ def reviewed_replay_display(command: CommandRecord | None) -> RedactedDisplay | 
         return RedactedDisplay.from_command_record(command)
     except ValueError:
         return None
+
+
+def reviewed_replay_argv(command: CommandRecord | None) -> tuple[str, ...] | None:
+    """Return the recorded argv an approved replay may execute.
+
+    The argv is re-derived from the recorded text every time, so a replay can
+    never run words the reviewed command does not spell.  A command captured
+    without a provable argv returns ``None``: there is nothing to replay, and
+    nothing is invented from a process name or a display string.
+    """
+    if command is None or command.argv is None or not command.active:
+        return None
+    if command.disposition is not CommandDisposition.REPLAYABLE:
+        return None
+    if captured_agent_tool(command):
+        # Agents resume a verified saved conversation, never a recorded argv.
+        return None
+    try:
+        argv = verify_zsh_argv(command.executable or command.display, command.argv)
+    except ZshArgvError:
+        return None
+    return reviewable_argv(argv)
 
 
 class RecoveryReason(StrEnum):
@@ -115,6 +141,7 @@ class RecoveryItem:
     directory_warning: str | None
     replay_display: str | None
     replay_eligible: bool
+    replay_argv: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +153,23 @@ class RecoveryWorkspace:
     def __post_init__(self) -> None:
         object.__setattr__(self, "items", tuple(self.items))
         object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
+
+
+def _reviewed_item_replay(shell: ShellRecord, supported: bool) -> tuple[str | None, tuple[str, ...] | None, bool]:
+    """Return (display, argv, eligible) for one recoverable shell.
+
+    A captured Zsh command is replayable only from its recorded argv: the
+    typed line alone cannot prove which words the shell executed.  Other
+    shells keep the reviewed display-text behaviour.
+    """
+    command = shell.command
+    display = reviewed_replay_display(command) if supported else None
+    argv = reviewed_replay_argv(command) if supported else None
+    if shell.shell_kind == "zsh":
+        eligible = argv is not None
+    else:
+        eligible = display is not None
+    return (display.value if display is not None else None), argv, eligible
 
 
 def reconcile(
@@ -173,10 +217,8 @@ def reconcile(
     resolve = directory_resolver or resolve_directory
     for shell, reason in candidates:
         directory, warning = resolve(Path(shell.cwd), home)
-        command = shell.command
         supported = shell.adapter in SUPPORTED_ADAPTERS
-        display = reviewed_replay_display(command) if supported else None
-        eligible = display is not None
+        display, argv, eligible = _reviewed_item_replay(shell, supported)
         items.append(
             RecoveryItem(
                 item_id=shell.shell_id,
@@ -191,8 +233,9 @@ def reconcile(
                 ),
                 directory=directory,
                 directory_warning=warning,
-                replay_display=display.value if display is not None else None,
+                replay_display=display,
                 replay_eligible=eligible,
+                replay_argv=argv,
             )
         )
     return RecoveryWorkspace(workspace_id, tuple(items), tuple(diagnostics))
@@ -245,10 +288,8 @@ def workspace_from_record(record: RecoveryRecord, home: Path) -> RecoveryWorkspa
     items: list[RecoveryItem] = []
     for stored in sorted(record.items, key=lambda item: item.item_id):
         directory, warning = resolve_directory(Path(stored.shell.cwd), home)
-        command = stored.shell.command
         supported = stored.shell.adapter in SUPPORTED_ADAPTERS
-        display = reviewed_replay_display(command) if supported else None
-        eligible = display is not None
+        display, argv, eligible = _reviewed_item_replay(stored.shell, supported)
         try:
             reason = RecoveryReason(stored.reason)
         except ValueError:
@@ -268,8 +309,9 @@ def workspace_from_record(record: RecoveryRecord, home: Path) -> RecoveryWorkspa
                 level,
                 directory,
                 warning,
-                display.value if display is not None else None,
+                display,
                 eligible,
+                argv,
             )
         )
     return RecoveryWorkspace(record.workspace_id, tuple(items), ())
@@ -318,6 +360,7 @@ def build_attempt(
     unsupported_adapter: set[str] = set()
     unavailable_resume: set[str] = set()
     unavailable_directory: set[str] = set()
+    unreplayable_command: set[str] = set()
     supports_native_argv = getattr(adapter, "supports_native_argv", False)
     for item_id in selected:
         stored = item_by_id[item_id]
@@ -355,6 +398,18 @@ def build_attempt(
                 if item_id not in choices and not native_argv:
                     unavailable_resume.add(item_id)
                     continue
+            elif stored.shell.shell_kind == "zsh":
+                # A captured Zsh command replays only from the argv the shell
+                # recorded.  Without one there is nothing to run: the item
+                # falls back to its directory instead of guessing a command.
+                argv = reviewed_replay_argv(command)
+                if argv is None:
+                    unreplayable_command.add(item_id)
+                elif directory_warning:
+                    unavailable_directory.add(item_id)
+                    continue
+                else:
+                    native_argv = argv
             elif command.executable and reviewed_replay_display(command) is not None:
                 executable = _parse_one_simple_command(command.executable).executable
                 if executable_resolver(executable) is None:
@@ -412,6 +467,16 @@ def build_attempt(
                 warnings=(*action.warnings, "executable unavailable"),
             )
             if set(action.item_ids) & missing_executable
+            else action
+            for action in actions
+        )
+    if unreplayable_command:
+        actions = tuple(
+            replace(
+                action,
+                warnings=(*action.warnings, "recorded command arguments unavailable"),
+            )
+            if set(action.item_ids) & unreplayable_command
             else action
             for action in actions
         )

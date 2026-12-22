@@ -52,7 +52,20 @@ if [[ -o interactive ]] && [[ ${ZSH_SUBSHELL:-0} == 0 ]] && [[ -z ${__termrecall
                 unset __termrecall_active_sequence
                 return 0
             }
-            __termrecall_queue "{\"schema_version\":1,\"type\":\"command_started\",\"shell_id\":\"$TERMRECALL_SHELL_ID\",\"command_sequence\":$__termrecall_active_sequence,\"command\":$TERMRECALL_JSON_RESULT}"
+            local __termrecall_frame="{\"schema_version\":1,\"type\":\"command_started\",\"shell_id\":\"$TERMRECALL_SHELL_ID\",\"command_sequence\":$__termrecall_active_sequence,\"command\":$TERMRECALL_JSON_RESULT}"
+            # Record the words Zsh itself derived for this line.  The service
+            # only accepts an argv that an independent literal tokenization
+            # of the same text reproduces, so a line that expands in any way
+            # is captured without an argv and can never be replayed.
+            if __termrecall_zsh_argv "$__termrecall_zsh_command"; then
+                local __termrecall_argv_frame="$__termrecall_frame,\"argv\":$TERMRECALL_JSON_ARRAY}"
+                if (( ${#__termrecall_argv_frame} < 4096 )); then
+                    __termrecall_queue "$__termrecall_argv_frame"
+                    export TERMRECALL_ACTIVE_COMMAND=$__termrecall_active_sequence
+                    return 0
+                fi
+            fi
+            __termrecall_queue "$__termrecall_frame}"
             export TERMRECALL_ACTIVE_COMMAND=$__termrecall_active_sequence
             return 0
         }
@@ -98,6 +111,42 @@ if [[ -o interactive ]] && [[ ${ZSH_SUBSHELL:-0} == 0 ]] && [[ -z ${__termrecall
                 unset TERMRECALL_BRIDGE_FD
                 return 0
             }
+            return 0
+        }
+
+        # Derive the words Zsh would execute for one line.  ${(z)} splits the
+        # line the way the shell splits it and ${(@Q)} removes one level of
+        # quoting, so empty arguments and arguments with spaces survive.  No
+        # expansion is performed: a word that would expand is reported as it
+        # was typed, and the service refuses it because it cannot prove the
+        # executed words.
+        __termrecall_zsh_argv() {
+            local line=${1-}
+            local -a words
+            local -a argv
+            (( ${#line} )) || return 1
+            words=(${(z)line}) || return 1
+            (( ${#words} )) || return 1
+            argv=("${(@Q)words}") || return 1
+            (( ${#argv} )) || return 1
+            __termrecall_json_array "${argv[@]}" || return 1
+            return 0
+        }
+
+        __termrecall_json_array() {
+            local -a items
+            items=("$@")
+            (( ${#items} )) || return 1
+            local result='['
+            local separator=''
+            local item
+            for item in "${items[@]}"; do
+                __termrecall_json_string "$item" || return 1
+                result+="${separator}${TERMRECALL_JSON_RESULT}"
+                separator=','
+            done
+            result+=']'
+            typeset -g TERMRECALL_JSON_ARRAY=$result
             return 0
         }
 
@@ -207,7 +256,8 @@ if [[ -o interactive ]] && [[ ${ZSH_SUBSHELL:-0} == 0 ]] && [[ -z ${__termrecall
             unset __termrecall_zsh_installed __termrecall_zsh_explicit_exit
             unset TERMRECALL_ACTIVE_COMMAND TERMRECALL_SHELL_ID TERMRECALL_COMMAND_SEQUENCE
             unfunction __termrecall_precmd __termrecall_preexec __termrecall_chpwd \
-                __termrecall_zsh_exit __termrecall_json_string __termrecall_queue \
+                __termrecall_zsh_exit __termrecall_json_string __termrecall_json_array \
+                __termrecall_queue __termrecall_zsh_argv \
                 __termrecall_cwd_changed __termrecall_prompt __termrecall_start_bridge \
                 __termrecall_zsh_close_bridge __termrecall_zsh_supported_terminal 2>/dev/null
             unfunction __termrecall_zsh_uninstall 2>/dev/null

@@ -296,11 +296,11 @@ class ZshReconstructionTests(unittest.TestCase):
                 _, (missing,) = build_attempt(record, ("tab",), frozenset(), adapter, home=project)
                 self.assertEqual(missing.level, RestorationLevel.UNAVAILABLE)
 
-    def test_approved_replay_keeps_zsh_cwd_and_literal_arguments(self):
+    def test_approved_replay_runs_the_recorded_zsh_argv(self):
         project = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        argv = ("printf", "hello", "world")
+        argv = ("printf", "hello", "", "two words")
         command = shlex.join(argv)
-        captured = CommandRecord(1, command, command, CommandDisposition.REPLAYABLE, True)
+        captured = CommandRecord(1, command, command, CommandDisposition.REPLAYABLE, True, argv)
         for terminal in ("kitty", "gnome-terminal"):
             with self.subTest(terminal=terminal):
                 shell = ShellRecord("tab", ProcessIdentity("old", 42, 12), terminal, str(project),
@@ -315,10 +315,16 @@ class ZshReconstructionTests(unittest.TestCase):
                               else list(action.argv[action.argv.index("--") + 1:]))
                     if not approved:
                         self.assertEqual(tokens, ["/fixture/zsh", "-i"])
+                        self.assertEqual(action.level, RestorationLevel.PARTIAL)
                         continue
                     self.assertEqual(action.level, RestorationLevel.RECONSTRUCTED)
                     self.assertEqual(tokens[:3], ["/fixture/zsh", "-f", "-c"])
-                    self.assertEqual(tokens[5:], [str(project), *argv])
+                    expected = [str(project), *argv]
+                    if terminal == "kitty":
+                        # Kitty drops empty quoted arguments from session files,
+                        # so every token is prefixed and un-prefixed in Zsh.
+                        expected = ["x" + token for token in expected]
+                    self.assertEqual(tokens[5:], expected)
                 native = ("codex", "resume", "session-id", "", "two words")
                 (agent,) = adapter.plan((LaunchItem("tab", project, None, native, shell_kind="zsh"),))
                 self.assertEqual(agent.level, RestorationLevel.RECONSTRUCTED)
@@ -328,3 +334,25 @@ class ZshReconstructionTests(unittest.TestCase):
                 if terminal == "kitty":
                     expected = ["x" + token for token in expected]
                 self.assertEqual(tokens[5:], expected)
+
+    def test_zsh_without_recorded_argv_never_replays_a_command(self):
+        project = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        argv = ("printf", "hello", "world")
+        command = shlex.join(argv)
+        captured = CommandRecord(1, command, command, CommandDisposition.REPLAYABLE, True)
+        for terminal in ("kitty", "gnome-terminal"):
+            with self.subTest(terminal=terminal):
+                shell = ShellRecord("tab", ProcessIdentity("old", 42, 12), terminal, str(project),
+                                    1, captured, None, shell_kind="zsh")
+                record = RecoveryRecord(1, "workspace", 1, 1.0,
+                                        (RecoveryItemRecord("tab", shell, "previous_boot"),), (), ())
+                installed = {name: f"/fixture/{name}" for name in (terminal, "zsh", "printf")}
+                adapter = create_adapter(terminal, installed.get)
+                _, (action,) = build_attempt(
+                    record, ("tab",), frozenset({"tab"}), adapter, installed.get, home=project,
+                )
+                tokens = (shlex.split(action.session.splitlines()[-1])[1:] if terminal == "kitty"
+                          else list(action.argv[action.argv.index("--") + 1:]))
+                self.assertEqual(tokens, ["/fixture/zsh", "-i"])
+                self.assertEqual(action.level, RestorationLevel.PARTIAL)
+                self.assertIn("recorded command arguments unavailable", action.warnings)

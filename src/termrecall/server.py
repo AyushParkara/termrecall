@@ -1240,7 +1240,7 @@ class TermRecallServer:
     @staticmethod
     def _recovery_view(item, home: Path | None = None, *, supports_native_argv: bool = False) -> RecoveryItemView:
         command = item.shell.command
-        display = reviewed_replay_display(command) if item.replay_eligible else None
+        display = reviewed_replay_display(command)
         agent_tool = captured_agent_tool(command)
         native = ()
         if (supports_native_argv and item.shell.adapter in {"gnome-terminal", "kitty"}
@@ -1255,7 +1255,7 @@ class TermRecallServer:
             str(item.directory),
             None if item.directory_warning is None else SafeExternalText.sanitize(item.directory_warning),
             display,
-            display is not None,
+            item.replay_eligible,
             "",
             "",
             int(bool(native)),
@@ -1263,6 +1263,7 @@ class TermRecallServer:
             agent_tool,
             title=item.shell.title or "",
             profile=item.shell.profile or "",
+            replay_argv=tuple(item.replay_argv or ()),
         )
 
     @staticmethod
