@@ -24,6 +24,15 @@ never attributes a thread to a process. Every other outcome refuses with a
 recorded reason.
 
 Binding is data only: nothing here opens a browser or launches anything.
+
+Known limitation
+----------------
+T3 records thread ids that :class:`~termrecall.t3_reference.T3ThreadReference`
+cannot represent; observed live, most real ids contain ``:`` and ``%``. Such an
+instance is refused with :attr:`RefusalReason.MALFORMED_THREAD_ID` and a
+diagnostic saying whether T3 state still records the thread, because the
+product's reference type is shared with the existing thread commands and this
+module must not change what they accept.
 """
 
 from collections.abc import Callable, Sequence
@@ -526,6 +535,35 @@ def _liveness(key: InstanceKey, current_boot_id: str, evidence_reader: EvidenceR
     return Liveness.DEAD if evidence.start_time != key.start_time else Liveness.LIVE
 
 
+def _unrepresentable(state_reader: T3StateReader, environment_id: object, thread_id: object) -> str:
+    """Say which identifier cannot form a reference, and whether T3 still records it.
+
+    T3 records thread ids that the product's own
+    :class:`~termrecall.t3_reference.T3ThreadReference` cannot represent (real
+    ids contain ``:`` and ``%``). Such an instance is refused, but the
+    diagnostic must show that the refusal is a representability limit rather
+    than missing provider evidence.
+    """
+    unusable = [
+        name for name, value in (("thread id", thread_id), ("environment id", environment_id))
+        if not isinstance(value, str) or _IDENTIFIER.fullmatch(value) is None
+    ]
+    recorded = ""
+    if isinstance(thread_id, str) and thread_id:
+        try:
+            state = state_reader.thread_state(thread_id)
+        except Exception:
+            state = None
+        if state is ThreadState.ACTIVE:
+            recorded = "; T3 state records this thread as active"
+        elif state is ThreadState.ENDED:
+            recorded = "; T3 state records this thread as ended"
+    return (
+        f"the {' and '.join(unusable) or 'thread reference'} cannot form an exact T3 thread reference"
+        f"{recorded}"
+    )
+
+
 def evaluate_instance(
     instance: InstanceKey,
     tool: str,
@@ -594,10 +632,7 @@ def evaluate_instance(
     try:
         reference = T3ThreadReference(environment_id, evidence.thread_id)
     except (TypeError, ValueError):
-        return refuse(
-            RefusalReason.MALFORMED_THREAD_ID,
-            "the recorded thread or environment id is not a usable thread reference",
-        )
+        return refuse(RefusalReason.MALFORMED_THREAD_ID, _unrepresentable(state_reader, environment_id, evidence.thread_id))
 
     try:
         state = state_reader.thread_state(reference.thread_id)

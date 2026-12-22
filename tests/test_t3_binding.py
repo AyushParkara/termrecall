@@ -376,6 +376,31 @@ class MalformedIdentifierTests(BindingFixture):
                 self.assertEqual(self.reasons(result), [RefusalReason.MALFORMED_THREAD_ID])
                 self.assertEqual(result.bindings, ())
 
+    def test_a_provider_thread_id_the_product_cannot_represent_is_refused_with_evidence(self):
+        """Known limitation, kept visible rather than silently worked around.
+
+        T3 records thread ids containing ':' and '%'. The product's own
+        T3ThreadReference rejects them, and this lane must not change what the
+        existing thread commands accept, so the instance is refused with a
+        diagnostic that shows provider state was consulted.
+        """
+        thread_id = "t3code:run-1:abc%0123456789abcdef0123456789abcdef%aaaaaaaa-bbbb"
+        reader = StubEvidence({4242: evidence(987654, thread_id)})
+        state = FakeState(threads={thread_id: ThreadState.ACTIVE})
+
+        result = bind_observation(
+            snapshot([row(4242, 987654)]), path=self.path, evidence_reader=reader,
+            state_reader=state, current_boot_id=BOOT, now=NOW,
+        )
+
+        refusal = result.decisions[0]
+        self.assertIsInstance(refusal, T3Refusal)
+        self.assertIs(refusal.reason, RefusalReason.MALFORMED_THREAD_ID)
+        self.assertIn("thread id cannot form an exact T3 thread reference", refusal.detail)
+        self.assertIn("T3 state records this thread as active", refusal.detail)
+        self.assertEqual(result.bindings, ())
+        self.assertEqual(state.thread_queries, [thread_id])
+
     def test_non_text_thread_id_is_rejected(self):
         reader = StubEvidence({4242: evidence(987654, 12345)})
         state = FakeState(threads={THREAD_A: ThreadState.ACTIVE})
