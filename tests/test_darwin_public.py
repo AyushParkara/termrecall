@@ -2,6 +2,7 @@
 """Cross-platform unit tests for public macOS backend dispatch and helpers."""
 
 from io import StringIO
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -172,9 +173,9 @@ class DarwinPublicTests(unittest.TestCase):
         self.assertIn('absolute path', stderr.getvalue())
 
     def test_setup_wheel_tag_never_labels_single_arch_darwin_as_universal2(self):
-        import importlib.util
-
-        if importlib.util.find_spec('setuptools.command.bdist_wheel') is None:
+        try:
+            import setuptools.command.bdist_wheel  # noqa: F401
+        except ImportError:
             self.skipTest('setuptools.command.bdist_wheel not installed')
         spec = importlib.util.spec_from_file_location('termrecall_setup', Path(__file__).resolve().parents[1] / 'setup.py')
         module = importlib.util.module_from_spec(spec)

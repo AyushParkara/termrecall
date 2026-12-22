@@ -48,6 +48,7 @@ jobs:
           test "$(uname -m)" = "$EXPECTED_ARCH"
           test "$(id -u)" -ne 0
           python -c 'import os, platform, sys; sys.exit(0 if sys.platform == "darwin" and platform.machine() == os.environ["EXPECTED_ARCH"] else "Expected native Darwin Python")'
+          python -m pip install --disable-pip-version-check 'setuptools>=68'
           qual_dir=$(mktemp -d "$RUNNER_TEMP/darwin-inventory.XXXXXXXX")
           export TERMRECALL_DARWIN_TEST_HELPER="$qual_dir/termrecall-darwin-process"
           xcrun --sdk macosx clang -std=c11 -Wall -Wextra -Werror -O2 \

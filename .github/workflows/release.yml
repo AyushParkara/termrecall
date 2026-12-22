@@ -30,7 +30,7 @@ jobs:
           export PATH="/opt/python/cp312-cp312/bin:$PATH"
           python -m venv /tmp/build-env
           source /tmp/build-env/bin/activate
-          python -m pip install 'build>=1,<2' 'twine>=6,<7'
+          python -m pip install 'build>=1,<2' 'twine>=6,<7' 'setuptools>=68'
           python -m build --outdir /tmp/dist
           auditwheel repair --plat manylinux_2_28_x86_64 -w /artifacts /tmp/dist/*.whl
           cp /tmp/dist/*.tar.gz /artifacts/
