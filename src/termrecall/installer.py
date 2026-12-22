@@ -307,6 +307,52 @@ def _build_uninstall_request(answers: dict[str, bool]) -> UninstallRequest:
     )
 
 
+def _remove_standalone_integrations(home: Path, stdout: TextIO, stderr: TextIO) -> None:
+    """Remove only the opt-in registrations TermRecall wrote, and nothing else.
+
+    The manifest-driven uninstall below never sees the macOS LaunchAgent or
+    the manifest-free shell hooks, so they are removed here first.  A file
+    TermRecall cannot prove it wrote is reported and left untouched.
+    """
+    from termrecall.launchd import LaunchdError
+    from termrecall.launchd import remove as launchd_remove
+    from termrecall.shell_hooks import ShellHookError
+    from termrecall.shell_hooks import disable as hook_disable
+    from termrecall.shell_hooks import status as hook_status
+
+    try:
+        result = launchd_remove(home)
+    except LaunchdError as exc:
+        print(f"uninstall: launchd: {exc}", file=stderr)
+    else:
+        if result.changed:
+            for message in result.messages:
+                print(f"uninstall: {message}", file=stdout)
+        for warning in result.warnings:
+            print(f"uninstall: launchd: {warning}", file=stderr)
+
+    for shell in ("zsh", "bash"):
+        try:
+            state = hook_status(shell, home, os.environ)
+        except ShellHookError as exc:
+            print(f"uninstall: {shell} hook: {exc}", file=stderr)
+            continue
+        if state.state == "absent":
+            continue
+        if state.state != "installed":
+            print(f"uninstall: left the {shell} hook alone: {state.detail}", file=stderr)
+            continue
+        try:
+            result = hook_disable(shell, home, os.environ)
+        except ShellHookError as exc:
+            print(f"uninstall: {shell} hook: {exc}", file=stderr)
+            continue
+        for message in result.messages:
+            print(f"uninstall: {message}", file=stdout)
+        for warning in result.warnings:
+            print(f"uninstall: {shell} hook: {warning}", file=stderr)
+
+
 def run_uninstall(
     args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr: TextIO
 ) -> int:
@@ -328,6 +374,9 @@ def run_uninstall(
         if answers is None:
             return _exit_code(LifecycleExit.USAGE)
         request = _build_uninstall_request(answers)
+    # Only after the request is accepted: an explicit uninstall also removes
+    # the opt-in registrations the manifest-driven plan never sees.
+    _remove_standalone_integrations(paths.home, stdout, stderr)
     try:
         plan = plan_uninstall(request, paths, uid)
     except LifecycleError as exc:

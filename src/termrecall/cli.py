@@ -178,7 +178,21 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--autostart", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore)
     setup.add_argument("--chooser", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore)
     setup.add_argument("--layout", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore)
+    setup.add_argument("--launchd", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore,
+                       help="register or disable the opt-in macOS LaunchAgent (never implicit)")
+    setup.add_argument("--zsh", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore,
+                       help="install or remove the standalone Zsh capture hook (no installer manifest needed)")
+    setup.add_argument("--bash-hook", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore,
+                       help="install or remove the standalone Bash capture hook (no installer manifest needed)")
+    setup.add_argument("--executable", help="absolute path to the termrecall executable used by the LaunchAgent")
     setup.add_argument("--dry-run", action="store_true", help="render the integration plan without writing")
+    launchd_command = commands.add_parser(
+        "launchd", help="register, disable, remove, or inspect the opt-in macOS LaunchAgent"
+    )
+    launchd_command.add_argument("setting", choices=("enable", "disable", "remove", "status"))
+    launchd_command.add_argument("--executable", help="absolute path to the termrecall executable (defaults to PATH lookup)")
+    launchd_command.add_argument("--no-load", action="store_true",
+                                 help="write the plist without asking launchctl to load it now")
     autostart = commands.add_parser("autostart", help="enable or disable the Cinnamon autostart entry")
     autostart.add_argument("setting", choices=("enable", "disable"))
     uninstall = commands.add_parser("uninstall", help="remove installed TermRecall integrations and application")
@@ -1504,6 +1518,82 @@ def _doctor(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     return EXIT_OK
 
 
+def _print_result(label: str, result: object, stdout: TextIO, stderr: TextIO) -> None:
+    for message in getattr(result, "messages", ()):
+        print(f"{label}: {message}", file=stdout)
+    for warning in getattr(result, "warnings", ()):
+        print(f"{label}: {warning}", file=stderr)
+
+
+def _launchd(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    """Explicit opt-in LaunchAgent control; never runs unless the user asked."""
+    from termrecall.launchd import LaunchdError, disable, install, remove, status
+
+    home = Path(os.environ.get("HOME") or Path.home())
+    try:
+        if args.setting == "status":
+            state = status(home)
+            print(f"launchd: {state.state}: {state.path}", file=stdout)
+            print(f"  {state.detail}", file=stdout)
+            return EXIT_WARNING if state.state in {"foreign", "unsafe"} else EXIT_OK
+        if args.setting == "enable":
+            result = install(home, args.executable, load=not args.no_load)
+        elif args.setting == "disable":
+            result = disable(home)
+        else:
+            result = remove(home)
+    except LaunchdError as exc:
+        print(f"error: launchd: {exc}", file=stderr)
+        return EXIT_REFUSED
+    _print_result("launchd", result, stdout, stderr)
+    return EXIT_OK
+
+
+def _standalone_setup(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    """Apply the manifest-free integrations requested on the command line."""
+    from termrecall.launchd import LaunchdError
+    from termrecall.launchd import disable as launchd_disable
+    from termrecall.launchd import install as launchd_install
+    from termrecall.shell_hooks import ShellHookError
+    from termrecall.shell_hooks import disable as hook_disable
+    from termrecall.shell_hooks import enable as hook_enable
+
+    home = Path(os.environ.get("HOME") or Path.home())
+    dry_run = bool(getattr(args, "dry_run", False))
+    code = EXIT_OK
+
+    launchd_state = getattr(args, "launchd", "preserve")
+    if launchd_state != "preserve":
+        try:
+            if launchd_state == "enable":
+                result = launchd_install(
+                    home, getattr(args, "executable", None), load=True, dry_run=dry_run
+                )
+            else:
+                result = launchd_disable(home, dry_run=dry_run)
+        except LaunchdError as exc:
+            print(f"error: launchd: {exc}", file=stderr)
+            code = max(code, EXIT_REFUSED)
+        else:
+            _print_result("launchd", result, stdout, stderr)
+
+    for flag, shell in (("zsh", "zsh"), ("bash_hook", "bash")):
+        state = getattr(args, flag, "preserve")
+        if state == "preserve":
+            continue
+        try:
+            if state == "enable":
+                result = hook_enable(shell, home, os.environ, dry_run=dry_run)
+            else:
+                result = hook_disable(shell, home, os.environ, dry_run=dry_run)
+        except ShellHookError as exc:
+            print(f"error: {shell} hook: {exc}", file=stderr)
+            code = max(code, EXIT_REFUSED)
+        else:
+            _print_result(f"{shell} hook", result, stdout, stderr)
+    return code
+
+
 def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
     parser = build_parser()
     try:
@@ -1524,18 +1614,35 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
             print(f"error: {exc}", file=stderr)
             return EXIT_FAILURE
         return EXIT_OK
+    if args.command == "launchd":
+        return _launchd(args, stdout, stderr)
     if args.command == "setup":
         from termrecall.installer import run_integration_setup
         from termrecall.installer_contract import DesiredState, IntegrationSetupRequest
 
-        request = IntegrationSetupRequest(
-            dry_run=args.dry_run,
-            bash=DesiredState(args.bash),
-            autostart=DesiredState(args.autostart),
-            chooser=DesiredState(args.chooser),
-            layout=DesiredState(args.layout),
+        standalone = {
+            "launchd": getattr(args, "launchd", "preserve"),
+            "zsh": getattr(args, "zsh", "preserve"),
+            "bash_hook": getattr(args, "bash_hook", "preserve"),
+        }
+        standalone_requested = any(value != "preserve" for value in standalone.values())
+        legacy_requested = any(
+            getattr(args, name) != "preserve" for name in ("bash", "autostart", "chooser", "layout")
         )
-        return run_integration_setup(request, stdout, stderr)
+        code = EXIT_OK
+        if standalone_requested:
+            code = _standalone_setup(args, stdout, stderr)
+        if legacy_requested or not standalone_requested:
+            request = IntegrationSetupRequest(
+                dry_run=args.dry_run,
+                bash=DesiredState(args.bash),
+                autostart=DesiredState(args.autostart),
+                chooser=DesiredState(args.chooser),
+                layout=DesiredState(args.layout),
+            )
+            legacy = run_integration_setup(request, stdout, stderr)
+            code = legacy if not standalone_requested else max(code, legacy)
+        return code
     if args.command == "autostart":
         from termrecall.installer import run_autostart
 

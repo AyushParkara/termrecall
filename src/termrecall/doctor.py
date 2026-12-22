@@ -357,6 +357,55 @@ def _lifecycle_diagnostics(paths: LifecyclePaths, uid: int) -> list[Diagnostic]:
 _CAPTURE_DESKTOPS = frozenset({"X-Cinnamon", "Cinnamon"})
 
 
+def _launchd_diagnostic(home: Path, uid: int, platform: str | None = None) -> Diagnostic:
+    """Read-only report of the opt-in LaunchAgent registration.
+
+    Nothing is installed, loaded, or removed here; ``termrecall launchd``
+    and ``termrecall setup --launchd`` are the only mutating entry points.
+    """
+    from termrecall.launchd import LaunchdError
+    from termrecall.launchd import status as launchd_status
+
+    active = sys.platform if platform is None else platform
+    if active != "darwin":
+        return Diagnostic(
+            "launchd agent", "ok",
+            "launchd auto-registration is not applicable on this platform",
+        )
+    try:
+        state = launchd_status(home, uid=uid)
+    except LaunchdError as exc:
+        return Diagnostic("launchd agent", "warning", f"registration could not be inspected: {exc}",
+                          "run termrecall launchd status")
+    if state.state == "absent":
+        return Diagnostic(
+            "launchd agent", "ok", "no LaunchAgent is registered (opt-in)",
+            "run termrecall launchd enable to register the periodic agent collector",
+        )
+    if state.state == "installed":
+        if state.executable and not os.path.exists(state.executable):
+            return Diagnostic(
+                "launchd agent", "warning",
+                f"registered executable is missing: {state.executable}",
+                "run termrecall launchd enable --executable with an absolute path",
+            )
+        return Diagnostic("launchd agent", "ok", f"LaunchAgent is registered at {state.path} ({state.detail})")
+    if state.state == "disabled":
+        return Diagnostic(
+            "launchd agent", "ok", f"LaunchAgent is registered but disabled at {state.path}",
+            "run termrecall launchd enable to enable it again",
+        )
+    if state.state == "foreign":
+        return Diagnostic(
+            "launchd agent", "warning", f"{state.path} exists but is not a TermRecall agent plist",
+            "TermRecall never modifies or removes it; inspect the file manually",
+        )
+    return Diagnostic(
+        "launchd agent", "error", state.detail,
+        "inspect the path; TermRecall never writes through a symlink or a foreign file",
+    )
+
+
 def run_doctor(paths: XDGPaths, adapter: TerminalAdapter, *, runtime_error: str | None = None) -> Sequence[Diagnostic]:
     """Run every check.
 
@@ -423,9 +472,11 @@ def run_doctor(paths: XDGPaths, adapter: TerminalAdapter, *, runtime_error: str 
     diagnostics.append(_chooser_config_check(paths))
     if runtime_error is None:
         diagnostics.append(_durability_check(paths))
+    home = Path(os.environ.get("HOME", str(Path.home())))
     try:
-        lifecycle_paths = resolve_lifecycle_paths(os.environ, Path(os.environ.get("HOME", str(Path.home()))))
+        lifecycle_paths = resolve_lifecycle_paths(os.environ, home)
         diagnostics.extend(_lifecycle_diagnostics(lifecycle_paths, os.getuid()))
     except (OSError, ValueError):
         diagnostics.append(Diagnostic("install manifest", "warning", "installed lifecycle paths could not be resolved from the environment", "set HOME and XDG roots or run ./install.sh"))
+    diagnostics.append(_launchd_diagnostic(home, os.getuid()))
     return tuple(diagnostics)
