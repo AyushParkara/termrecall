@@ -4,6 +4,7 @@
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import errno
 import fcntl
 import json
 import os
@@ -18,6 +19,7 @@ from termrecall.lifecycle_fs import (
     _open_dir_chain, _validate_parent_fd, atomic_write, ensure_parent_directory,
 )
 from termrecall.paths import read_boot_id
+from termrecall.state_compat import strip_unknown_fields, unknown_field_paths
 from termrecall.tty_inventory import TTYForegroundMember, TTYSession, live_tty_sessions
 
 _MAX_BYTES = 262_144
@@ -40,6 +42,15 @@ class InvalidObservation(ValueError):
 
 class UnsupportedObservationVersion(ValueError):
     """A snapshot version this build must not overwrite."""
+
+
+class FrozenObservation(ValueError):
+    """A saved observation this build must neither rewrite nor delete.
+
+    Raised when a saved observation carries a version or a field this build
+    does not understand.  The file is left byte-for-byte untouched so no
+    information is dropped by an older build.
+    """
 
 
 def observation_path() -> Path:
@@ -133,7 +144,64 @@ def _decode_tty_rows(data: object) -> tuple[TTYSession, ...]:
     return result
 
 
+def _read_observation_bytes(path: Path) -> bytes | None:
+    """Return the raw bytes of a verified private observation file, or None."""
+    uid = os.getuid()
+    try:
+        directory, _ = _open_dir_chain(path.parent)
+    except FileNotFoundError:
+        return None
+    try:
+        _validate_parent_fd(directory, uid)
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(
+                    f'refusing to follow {path.name}: it is a symbolic link'
+                ) from exc
+            raise ValueError(f'cannot read {path.name}: {exc}') from exc
+    finally:
+        os.close(directory)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError('observation file is not a private regular file')
+        raw = stream.read(_MAX_BYTES + 1)
+    if len(raw) > _MAX_BYTES:
+        # The version was not read; do not treat an oversized file as replaceable.
+        raise ValueError('observation file exceeds its size limit')
+    return raw
+
+
+def _frozen_reason(path: Path) -> str | None:
+    """Return why this build must not overwrite ``path``, or None."""
+    raw = _read_observation_bytes(path)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None  # corrupt data is replaceable once a new scan succeeds
+    if not isinstance(data, dict) or type(data.get('version')) is not int:
+        return None
+    if data['version'] not in (1, 2):
+        return f'unsupported saved observation version: {data["version"]}'
+    unknown = unknown_field_paths(data, 'agent observation')
+    if unknown:
+        return f'field(s) this build does not understand ({", ".join(unknown)})'
+    return None
+
+
 def save_observation(path: Path, *, extra_process_names: Iterable[str] = ()) -> AgentSnapshot:
+    reason = _frozen_reason(path)
+    if reason is not None:
+        raise FrozenObservation(
+            f'refusing to overwrite {path.name}: {reason}. Upgrade TermRecall or move '
+            f'the file aside; the file was left untouched.'
+        )
     result = _observe(extra_process_names=extra_process_names)
     data = _encode(result)
     uid = os.getuid()
@@ -158,11 +226,23 @@ def collect_observation() -> AgentSnapshot:
         except InvalidObservation:
             # Replace corrupt data only after obtaining a successful new scan.
             old = None
+        if old is not None and old[2]:
+            raise FrozenObservation(
+                f'refusing to overwrite {current.name}: it contains field(s) this build '
+                f'does not understand ({", ".join(old[2])}). Upgrade TermRecall or move the '
+                f'file aside; the file was left untouched.'
+            )
         if old is not None and old[0].boot_id != result.boot_id:
             try:
                 _load_observation(previous)
             except InvalidObservation:
                 pass  # The current slot is a validated replacement.
+            reason = _frozen_reason(previous)
+            if reason is not None:
+                raise FrozenObservation(
+                    f'refusing to overwrite {previous.name}: {reason}. Upgrade TermRecall '
+                    f'or move the file aside; the file was left untouched.'
+                )
             atomic_write(previous, old[1], 0o600, uid)
         atomic_write(current, data, 0o600, uid)
         return result
@@ -194,34 +274,24 @@ def load_observation(path: Path) -> AgentSnapshot | None:
     return decoded[0] if decoded is not None else None
 
 
-def _load_observation(path: Path) -> tuple[AgentSnapshot, bytes] | None:
-    uid = os.getuid()
-    try:
-        directory, _ = _open_dir_chain(path.parent)
-        try:
-            _validate_parent_fd(directory, uid)
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        finally:
-            os.close(directory)
-    except FileNotFoundError:
+def _load_observation(path: Path) -> tuple[AgentSnapshot, bytes, tuple[str, ...]] | None:
+    """Return ``(snapshot, original bytes, unknown top-level field paths)``."""
+    raw = _read_observation_bytes(path)
+    if raw is None:
         return None
-    with os.fdopen(fd, 'rb') as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o600:
-            raise ValueError('observation file is not a private regular file')
-        raw = stream.read(_MAX_BYTES + 1)
-    if len(raw) > _MAX_BYTES:
-        # The version was not read; do not treat an oversized file as replaceable.
-        raise ValueError('observation file exceeds its size limit')
     try:
         data = json.loads(raw)
         if not isinstance(data, dict) or type(data.get('version')) is not int:
             raise ValueError
+        if data['version'] not in (1, 2):
+            raise UnsupportedObservationVersion(f"unsupported saved observation version: {data['version']}")
         fields = {'version', 'boot_id', 'observed_at', 'rows'}
         if data['version'] == 2:
             fields.add('tty_rows')
-        elif data['version'] != 1:
-            raise UnsupportedObservationVersion(f"unsupported saved observation version: {data['version']}")
+        # Unknown-but-harmless top-level fields must not make a readable
+        # observation look corrupt; they are stripped for decoding only and
+        # reported so the caller refuses to rewrite the file.
+        data, unknown = strip_unknown_fields(data, 'agent observation')
         if set(data) != fields:
             raise ValueError
         timestamp = datetime.fromisoformat(data['observed_at'])
@@ -239,7 +309,7 @@ def _load_observation(path: Path) -> tuple[AgentSnapshot, bytes] | None:
             rows.append(AgentInstance(row['pid'], row['start_time'], row['tool'], evidence,
                                       TerminalAttachment(row['attachment'])))
         tty_rows = _decode_tty_rows(data['tty_rows']) if data['version'] == 2 else None
-        return AgentSnapshot(str(UUID(data['boot_id'])), timestamp, tuple(rows), tty_rows), raw
+        return AgentSnapshot(str(UUID(data['boot_id'])), timestamp, tuple(rows), tty_rows), raw, unknown
     except UnsupportedObservationVersion:
         raise
     except (AttributeError, ValueError, TypeError, KeyError, RecursionError, OverflowError) as exc:

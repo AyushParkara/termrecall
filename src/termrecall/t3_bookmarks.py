@@ -2,6 +2,7 @@
 """Persist explicit T3 browser references independently of captured sessions."""
 
 from dataclasses import dataclass
+import errno
 import fcntl
 import json
 import os
@@ -11,6 +12,7 @@ import stat
 from termrecall.lifecycle_fs import (
     _open_dir_chain, _validate_parent_fd, atomic_write, ensure_parent_directory,
 )
+from termrecall.state_compat import strip_unknown_fields
 from termrecall.t3_reference import T3ThreadReference, parse_t3_thread_link
 
 _MAX_BOOKMARKS = 128
@@ -34,11 +36,20 @@ def bookmark_path() -> Path:
     return root / "termrecall" / "t3-bookmarks.json"
 
 
-def _load(directory: int, name: str) -> tuple[T3Bookmark, ...]:
+class FrozenBookmarks(ValueError):
+    """Saved bookmarks this build must neither rewrite nor delete."""
+
+
+def _load(directory: int, name: str) -> tuple[tuple[T3Bookmark, ...], tuple[str, ...]]:
+    """Return ``(bookmarks, unknown field paths)`` for a verified private file."""
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     except FileNotFoundError:
-        return ()
+        return (), ()
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"refusing to follow {name}: it is a symbolic link") from exc
+        raise ValueError(f"cannot read {name}: {exc}") from exc
     with os.fdopen(fd, "rb") as stream:
         metadata = os.fstat(stream.fileno())
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
@@ -49,8 +60,15 @@ def _load(directory: int, name: str) -> tuple[T3Bookmark, ...]:
         raise ValueError("T3 bookmarks exceed their size limit")
     try:
         payload = json.loads(raw)
-        if (not isinstance(payload, dict) or set(payload) != {"version", "bookmarks"}
-                or type(payload["version"]) is not int or payload["version"] != 1):
+        if not isinstance(payload, dict) or type(payload.get("version")) is not int:
+            raise ValueError
+        if payload["version"] != 1:
+            raise ValueError(f"unsupported saved T3 bookmarks version: {payload['version']}")
+        # Unknown-but-harmless fields must not make saved bookmarks unreadable;
+        # they are stripped for decoding only and reported so the caller
+        # refuses to rewrite the file and drop them.
+        payload, unknown = strip_unknown_fields(payload, "bookmarks")
+        if set(payload) != {"version", "bookmarks"}:
             raise ValueError
         rows = payload["bookmarks"]
         if not isinstance(rows, list) or len(rows) > _MAX_BOOKMARKS:
@@ -65,7 +83,7 @@ def _load(directory: int, name: str) -> tuple[T3Bookmark, ...]:
                 raise ValueError
             seen.add(bookmark.reference)
             result.append(bookmark)
-        return tuple(result)
+        return tuple(result), unknown
     except (ValueError, RecursionError) as exc:
         raise ValueError("invalid or unsupported T3 bookmarks file") from exc
 
@@ -77,7 +95,7 @@ def list_t3_bookmarks(path: Path) -> tuple[T3Bookmark, ...]:
         return ()
     try:
         _validate_parent_fd(directory, os.getuid())
-        return _load(directory, path.name)
+        return _load(directory, path.name)[0]
     finally:
         os.close(directory)
 
@@ -103,7 +121,13 @@ def _update_bookmarks(path: Path, reference: T3ThreadReference, bookmark: T3Book
     try:
         _validate_parent_fd(directory, uid)
         fcntl.flock(directory, fcntl.LOCK_EX)
-        current = _load(directory, path.name)
+        current, unknown = _load(directory, path.name)
+        if unknown:
+            raise FrozenBookmarks(
+                f"refusing to rewrite {path.name}: it contains field(s) this build does not "
+                f"understand ({', '.join(unknown)}). Upgrade TermRecall or move the file "
+                f"aside; the file was left untouched."
+            )
         updated = tuple(item for item in current if item.reference != reference)
         if bookmark is not None:
             if len(updated) >= _MAX_BOOKMARKS:

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 import threading
@@ -18,6 +20,7 @@ from typing import Any
 
 from termrecall.installer_probe import has_private_write_access
 from termrecall.paths import create_private_directory_at
+from termrecall.state_compat import strip_unknown_fields
 
 from termrecall.model import (
     SCHEMA_VERSION,
@@ -41,6 +44,10 @@ _CHECKPOINT_PREFIX = "checkpoint-"
 _CHECKPOINT_SUFFIX = ".json"
 _CHECKPOINT_DIGITS = 20
 _MAX_CHECKPOINTS = 10
+# ``_atomic_json_write`` creates exactly this shape of temporary name while it
+# holds the exclusive store lock, so any leftover is an uncommitted write from
+# a process that died before ``os.replace``.
+_TEMPORARY_NAME = re.compile(r"\.tmp-[0-9a-f]{32}\Z")
 
 
 class UnsafeStatePath(RuntimeError):
@@ -49,6 +56,40 @@ class UnsafeStatePath(RuntimeError):
 
 class UnsupportedSchemaVersion(ValueError):
     """Persisted state cannot be decoded by this version."""
+
+
+class CorruptStateError(ValueError):
+    """A durable state file exists but cannot be parsed or decoded.
+
+    Subclasses :class:`ValueError` so existing call sites that already treat a
+    bad state file as a value error keep working.
+    """
+
+
+class UnwritableStateError(ValueError):
+    """A durable state file must not be rewritten, truncated, or deleted.
+
+    Raised when a destination holds a newer schema version, a field this build
+    does not understand, or bytes this build cannot decode.  The file is left
+    byte-for-byte untouched.
+    """
+
+
+def _unreadable(name: str, detail: str) -> CorruptStateError:
+    return CorruptStateError(
+        f"{name} is unreadable: {detail}. TermRecall left the file untouched; "
+        f"move it aside (for example to {name}.corrupt) to continue."
+    )
+
+
+def _open_failure(name: str, exc: OSError) -> UnsafeStatePath:
+    if exc.errno == errno.ELOOP:
+        return UnsafeStatePath(f"refusing to follow {name}: it is a symbolic link")
+    if exc.errno == errno.ENOTDIR:
+        return UnsafeStatePath(f"cannot open {name}: a parent component is not a directory")
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        return UnsafeStatePath(f"cannot open {name}: this user may not read it ({exc.strerror})")
+    return UnsafeStatePath(f"cannot open {name}: {exc}")
 
 
 class SnapshotStore:
@@ -72,6 +113,7 @@ class SnapshotStore:
         self._closed = False
         with self._transaction():
             self._cleanup_stale_recovery_unlocked()
+            self._cleanup_stale_temporaries_unlocked()
 
     def __enter__(self) -> SnapshotStore:
         return self
@@ -104,6 +146,7 @@ class SnapshotStore:
             snapshot_from_dict,
             maximum=MAX_SNAPSHOT_BYTES,
             kind="snapshot",
+            context="snapshot",
         )
         self._prune_checkpoints_unlocked()
         return self.state_dir / name
@@ -138,13 +181,19 @@ class SnapshotStore:
             raise ValueError("invalid resolved shell marker")
 
     def _shell_is_resolved_unlocked(self, shell: ShellRecord) -> bool:
+        name = self._resolved_shell_name(shell)
         try:
-            payload = self._read_json(
-                self._resolved_shell_name(shell), maximum=MAX_TOMBSTONE_BYTES, kind="resolved shell",
+            payload, _unknown = self._read_document(
+                name, maximum=MAX_TOMBSTONE_BYTES, kind="resolved shell", context="resolved shell",
             )
         except FileNotFoundError:
             return False
-        self._validate_resolved_shell(payload)
+        try:
+            self._validate_resolved_shell(payload)
+        except ValueError as exc:
+            # Never treat an unreadable marker as "not resolved": that would
+            # offer a shell the user already completed or discarded.
+            raise _unreadable(name, str(exc)) from exc
         return True
 
     def unresolved_snapshot(self, snapshot: Snapshot) -> Snapshot:
@@ -155,23 +204,24 @@ class SnapshotStore:
 
     def _load_recovery_unlocked(self, *, cleanup: bool = True) -> RecoveryRecord | None:
         try:
-            payload = self._read_json(
-                "recovery.json", maximum=MAX_RECOVERY_BYTES, kind="recovery", preserve_atime=not cleanup,
+            payload, unknown = self._read_document(
+                "recovery.json", maximum=MAX_RECOVERY_BYTES, kind="recovery", context="recovery",
+                preserve_atime=not cleanup,
             )
         except FileNotFoundError:
             return None
         try:
-            record = self._decode(payload, recovery_from_dict)
-            if self._has_terminal_tombstone(record.workspace_id, preserve_atime=not cleanup):
-                if cleanup:
-                    os.unlink("recovery.json", dir_fd=self._state_fd)
-                    os.fsync(self._state_fd)
-                return None
-            return record
+            record = self._decode(payload, recovery_from_dict, source="recovery.json")
+        except UnsupportedSchemaVersion:
+            raise
         except (TypeError, ValueError) as exc:
-            if isinstance(exc, UnsupportedSchemaVersion):
-                raise
-            raise ValueError(f"invalid recovery record: {exc}") from exc
+            raise _unreadable("recovery.json", f"not a valid recovery record ({exc})") from exc
+        if self._has_terminal_tombstone(record.workspace_id, preserve_atime=not cleanup):
+            if cleanup and not unknown:
+                os.unlink("recovery.json", dir_fd=self._state_fd)
+                os.fsync(self._state_fd)
+            return None
+        return record
 
     def write_recovery(self, record: RecoveryRecord) -> None:
         with self._transaction():
@@ -187,6 +237,7 @@ class SnapshotStore:
                 recovery_from_dict,
                 maximum=MAX_RECOVERY_BYTES,
                 kind="recovery",
+                context="recovery",
             )
 
     def _update_recovery(
@@ -225,6 +276,7 @@ class SnapshotStore:
             recovery_from_dict,
             maximum=MAX_RECOVERY_BYTES,
             kind="recovery",
+            context="recovery",
         )
 
     def begin_attempt(
@@ -349,6 +401,7 @@ class SnapshotStore:
                     self._validate_resolved_shell,
                     maximum=MAX_TOMBSTONE_BYTES,
                     kind="resolved shell",
+                    context="resolved shell",
                 )
         self._atomic_json_write(
             tombstone_name,
@@ -356,6 +409,7 @@ class SnapshotStore:
             self._validate_tombstone,
             maximum=MAX_TOMBSTONE_BYTES,
             kind="tombstone",
+            context="tombstone",
         )
         os.unlink("recovery.json", dir_fd=self._state_fd)
         os.fsync(self._state_fd)
@@ -433,40 +487,53 @@ class SnapshotStore:
         try:
             parent_fd = os.open(boundary, flags)
         except OSError as exc:
-            raise UnsafeStatePath(f"unsafe state directory root: {exc}") from exc
+            raise UnsafeStatePath(f"cannot open state root boundary {boundary}: {exc}") from exc
         try:
             if create_parents:
                 SnapshotStore._validate_state_directory_fd(
                     parent_fd,
-                    "root boundary",
+                    f"state root boundary {boundary}",
                     private=False,
+                    path=boundary,
                 )
             for index, component in enumerate(relative.parts):
                 final = index == len(relative.parts) - 1
+                target = absolute if final else boundary.joinpath(*relative.parts[: index + 1])
+                label = f"state directory {target}"
                 try:
                     next_fd = os.open(component, flags, dir_fd=parent_fd)
                 except FileNotFoundError as exc:
                     if not final and not create_parents:
                         raise UnsafeStatePath(
-                            f"unsafe state directory ancestor {component}: {exc}"
+                            f"cannot open {label}: {exc}"
                         ) from exc
                     try:
                         next_fd = create_private_directory_at(parent_fd, component)
                     except OSError as create_exc:
-                        label = "state directory" if final else f"ancestor {component}"
                         raise UnsafeStatePath(
-                            f"unsafe state directory {label}: {create_exc}"
+                            f"cannot create {label}: {create_exc}"
                         ) from create_exc
                 except OSError as exc:
-                    raise UnsafeStatePath(
-                        f"unsafe state directory ancestor {component}: {exc}"
-                    ) from exc
+                    try:
+                        link = os.stat(component, dir_fd=parent_fd, follow_symlinks=False)
+                    except OSError:
+                        link = None
+                    if link is not None and stat.S_ISLNK(link.st_mode):
+                        reason = "it is a symbolic link"
+                    elif exc.errno == errno.ELOOP:
+                        reason = "it is a symbolic link"
+                    elif exc.errno == errno.ENOTDIR:
+                        reason = "it is not a directory"
+                    else:
+                        reason = str(exc)
+                    raise UnsafeStatePath(f"cannot open {label}: {reason}") from exc
                 try:
                     if create_parents or final:
                         SnapshotStore._validate_state_directory_fd(
                             next_fd,
-                            "state directory" if final else "ancestor",
+                            label,
                             private=final,
+                            path=target,
                         )
                 except BaseException:
                     os.close(next_fd)
@@ -486,20 +553,22 @@ class SnapshotStore:
         label: str,
         *,
         private: bool = True,
+        path: Path | None = None,
     ) -> None:
         metadata = os.fstat(fd)
         problem: str | None = None
         mode = stat.S_IMODE(metadata.st_mode)
         if not stat.S_ISDIR(metadata.st_mode):
-            problem = "type"
+            problem = "is not a directory"
         elif metadata.st_uid != os.getuid():
-            problem = "owner"
+            problem = "is owned by another user"
         elif private and mode != 0o700:
-            problem = "mode must be 0700"
+            remedy = f" (run: chmod 700 {path})" if path is not None else ""
+            problem = f"has mode {mode:04o}; expected 0700{remedy}"
         elif not private and not has_private_write_access(fd, metadata):
-            problem = "mode must grant write access only to the owner or a verified private user group"
+            problem = "is writable outside a verified private user group"
         if problem is not None:
-            raise UnsafeStatePath(f"unsafe state directory {label} {problem}")
+            raise UnsafeStatePath(f"{label} {problem}")
 
     def _atomic_json_write(
         self,
@@ -509,8 +578,9 @@ class SnapshotStore:
         *,
         maximum: int,
         kind: str,
+        context: str | None = None,
     ) -> None:
-        self._verify_existing_destination(destination)
+        self._assert_writable_destination(destination, maximum=maximum, kind=kind, context=context)
         encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         if len(encoded) > maximum:
             raise ValueError(f"serialized {kind} exceeds size limit {maximum}")
@@ -558,17 +628,53 @@ class SnapshotStore:
             self._remove_known_temporary(temporary)
             raise
 
-    def _verify_existing_destination(self, name: str) -> None:
+    def _verify_existing_destination(self, name: str) -> bool:
+        """Return whether ``name`` already exists, refusing unsafe objects."""
         try:
             metadata = os.stat(name, dir_fd=self._state_fd, follow_symlinks=False)
         except FileNotFoundError:
-            return
+            return False
         if not stat.S_ISREG(metadata.st_mode):
-            raise UnsafeStatePath(f"unsafe state file type: {name}")
+            raise UnsafeStatePath(f"refusing to overwrite {name}: it is not a regular file")
         if metadata.st_uid != os.getuid():
-            raise UnsafeStatePath(f"unsafe state file owner: {name}")
+            raise UnsafeStatePath(f"refusing to overwrite {name}: it is owned by another user")
         if stat.S_IMODE(metadata.st_mode) != 0o600:
-            raise UnsafeStatePath(f"unsafe state file mode: {name}")
+            raise UnsafeStatePath(
+                f"refusing to overwrite {name}: its mode is "
+                f"{stat.S_IMODE(metadata.st_mode):04o}; expected 0600"
+            )
+        return True
+
+    def _assert_writable_destination(
+        self, name: str, *, maximum: int, kind: str, context: str | None,
+    ) -> None:
+        """Refuse to overwrite a destination this build must leave untouched.
+
+        A newer schema version, a field this build does not understand, or
+        bytes this build cannot decode all mean the same thing: writing here
+        would silently drop data the user still has on disk.
+        """
+        if not self._verify_existing_destination(name) or context is None:
+            return
+        try:
+            payload = self._read_json(name, maximum=maximum, kind=kind)
+        except (UnsafeStatePath, ValueError, OSError) as exc:
+            raise UnwritableStateError(f"refusing to overwrite {name}: {exc}") from exc
+        version = payload.get("schema_version")
+        if isinstance(version, bool) or not isinstance(version, int) or version != SCHEMA_VERSION:
+            raise UnwritableStateError(
+                f"refusing to overwrite {name}: it was written by a different TermRecall "
+                f"schema version ({version!r}); this build reads schema version "
+                f"{SCHEMA_VERSION}. Upgrade or install the matching build, or move the "
+                f"file aside. The file was left untouched."
+            )
+        _cleaned, unknown = strip_unknown_fields(payload, context)
+        if unknown:
+            raise UnwritableStateError(
+                f"refusing to rewrite {name}: it contains field(s) this build does not "
+                f"understand ({', '.join(unknown)}). Upgrade TermRecall or move the file "
+                f"aside; the file was left untouched."
+            )
 
     def _remove_known_temporary(self, name: str) -> None:
         try:
@@ -580,26 +686,105 @@ class SnapshotStore:
 
     def _cleanup_stale_recovery_unlocked(self) -> None:
         try:
-            payload = self._read_json("recovery.json", maximum=MAX_RECOVERY_BYTES, kind="recovery")
+            payload, unknown = self._read_document(
+                "recovery.json", maximum=MAX_RECOVERY_BYTES, kind="recovery", context="recovery",
+            )
         except FileNotFoundError:
             return
-        record = self._decode(payload, recovery_from_dict)
-        if self._has_terminal_tombstone(record.workspace_id):
+        except (UnsafeStatePath, OSError, ValueError) as exc:
+            self.diagnostics.append(
+                f"recovery.json could not be read and was left untouched: {exc}"
+            )
+            return
+        try:
+            record = self._decode(payload, recovery_from_dict, source="recovery.json")
+        except UnsupportedSchemaVersion as exc:
+            self.diagnostics.append(f"recovery.json was left untouched: {exc}")
+            return
+        except (TypeError, ValueError) as exc:
+            self.diagnostics.append(
+                f"recovery.json is not a valid recovery record and was left untouched: {exc}"
+            )
+            return
+        if unknown:
+            self.diagnostics.append(
+                "recovery.json contains field(s) this build does not understand "
+                f"({', '.join(unknown)}); it is read-only for this build"
+            )
+            return
+        try:
+            stale = self._has_terminal_tombstone(record.workspace_id)
+        except (UnsafeStatePath, OSError, ValueError) as exc:
+            self.diagnostics.append(
+                f"recovery tombstone could not be verified; recovery.json was left untouched: {exc}"
+            )
+            return
+        if stale:
             os.unlink("recovery.json", dir_fd=self._state_fd)
             os.fsync(self._state_fd)
+
+    def _cleanup_stale_temporaries_unlocked(self) -> None:
+        """Remove uncommitted temporary files left by a process that died.
+
+        Only names this store creates under its exclusive lock are considered,
+        and only when they are still private regular files owned by this user.
+        A temporary file is by definition a write that never reached
+        ``os.replace``, so removing it cannot lose committed state.
+        """
+        removed: list[str] = []
+        for name in os.listdir(self._state_fd):
+            if _TEMPORARY_NAME.fullmatch(name) is None:
+                continue
+            try:
+                metadata = os.stat(name, dir_fd=self._state_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != os.getuid()
+                or stat.S_IMODE(metadata.st_mode) != 0o600
+            ):
+                self.diagnostics.append(
+                    f"left unexpected temporary state file {name} untouched"
+                )
+                continue
+            try:
+                os.unlink(name, dir_fd=self._state_fd)
+            except FileNotFoundError:
+                continue
+            removed.append(name)
+        if removed:
+            os.fsync(self._state_fd)
+            self.diagnostics.append(
+                "removed uncommitted temporary state file(s) left by an interrupted write: "
+                + ", ".join(sorted(removed))
+            )
 
     def _has_terminal_tombstone(self, workspace_id: str, *, preserve_atime: bool = False) -> bool:
         for name in ("recovery-completion.json", "recovery-discard.json"):
             try:
-                payload = self._read_json(
-                    name, maximum=MAX_TOMBSTONE_BYTES, kind="tombstone", preserve_atime=preserve_atime,
+                payload, _unknown = self._read_document(
+                    name, maximum=MAX_TOMBSTONE_BYTES, kind="tombstone", context="tombstone",
+                    preserve_atime=preserve_atime,
                 )
             except FileNotFoundError:
                 continue
-            validated = self._validate_tombstone(payload)
+            try:
+                validated = self._validate_tombstone(payload)
+            except ValueError as exc:
+                # An unreadable tombstone must never read as "no tombstone":
+                # that would resurrect a workspace the user already finished.
+                raise _unreadable(name, str(exc)) from exc
             if validated["workspace_id"] == workspace_id:
                 return True
         return False
+
+    def _read_document(
+        self, name: str, *, maximum: int, kind: str, context: str, preserve_atime: bool = False,
+    ) -> tuple[Mapping[str, object], tuple[str, ...]]:
+        """Read a durable document and separate fields this build cannot decode."""
+        payload = self._read_json(name, maximum=maximum, kind=kind, preserve_atime=preserve_atime)
+        return strip_unknown_fields(payload, context)
 
     def _read_json(
         self, name: str, *, maximum: int, kind: str, preserve_atime: bool = False,
@@ -607,17 +792,25 @@ class SnapshotStore:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         if preserve_atime:
             flags |= os.O_NOATIME
-        fd = os.open(name, flags, dir_fd=self._state_fd)
+        try:
+            fd = os.open(name, flags, dir_fd=self._state_fd)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise _open_failure(name, exc) from exc
         try:
             metadata = os.fstat(fd)
             if not stat.S_ISREG(metadata.st_mode):
-                raise UnsafeStatePath(f"unsafe state file type: {name}")
+                raise UnsafeStatePath(f"refusing to read {name}: it is not a regular file")
             if metadata.st_uid != os.getuid():
-                raise UnsafeStatePath(f"unsafe state file owner: {name}")
+                raise UnsafeStatePath(f"refusing to read {name}: it is owned by another user")
             if stat.S_IMODE(metadata.st_mode) != 0o600:
-                raise UnsafeStatePath(f"unsafe state file mode: {name}")
+                raise UnsafeStatePath(
+                    f"refusing to read {name}: its mode is "
+                    f"{stat.S_IMODE(metadata.st_mode):04o}; expected 0600"
+                )
             if metadata.st_size > maximum:
-                raise ValueError(f"serialized {kind} exceeds size limit {maximum}")
+                raise _unreadable(name, f"serialized {kind} exceeds size limit {maximum}")
             chunks: list[bytes] = []
             remaining = maximum + 1
             while remaining:
@@ -627,27 +820,37 @@ class SnapshotStore:
                 chunks.append(chunk)
                 remaining -= len(chunk)
             if sum(map(len, chunks)) > maximum:
-                raise ValueError(f"serialized {kind} exceeds size limit {maximum}")
+                raise _unreadable(name, f"serialized {kind} exceeds size limit {maximum}")
         finally:
             os.close(fd)
-        value = json.loads(b"".join(chunks))
+        raw = b"".join(chunks)
+        try:
+            value = json.loads(raw)
+        except (UnicodeError, ValueError, RecursionError) as exc:
+            raise _unreadable(name, f"not valid JSON ({exc})") from exc
         if not isinstance(value, Mapping):
-            raise ValueError("persisted state must be an object")
+            raise _unreadable(name, "persisted state must be an object")
         return value
 
     def _decode(
         self,
         payload: Mapping[str, object],
         decoder: Callable[[Mapping[str, object]], Any],
+        *,
+        source: str | None = None,
     ) -> Any:
         version = payload.get("schema_version")
         if isinstance(version, bool) or not isinstance(version, int):
-            raise ValueError("schema_version must be an integer")
+            raise _unreadable(source or "persisted state", "schema_version must be an integer")
         if version != SCHEMA_VERSION:
             migration = MIGRATIONS.get(version)
             if migration is None:
                 detail = f"no migration for schema version {version}" if version < SCHEMA_VERSION else f"unsupported schema version {version}"
-                raise UnsupportedSchemaVersion(detail)
+                raise UnsupportedSchemaVersion(
+                    f"{source or 'persisted state'}: {detail}; this build reads schema "
+                    f"version {SCHEMA_VERSION}. Install the TermRecall build that wrote "
+                    f"this file, or move it aside. The file was left untouched."
+                )
             payload = migration(payload)
         return decoder(payload)
 
@@ -666,8 +869,10 @@ class SnapshotStore:
         valid: list[Snapshot] = []
         for name in self._checkpoint_names():
             try:
-                payload = self._read_json(name, maximum=MAX_SNAPSHOT_BYTES, kind="snapshot")
-                item = self._decode(payload, snapshot_from_dict)
+                payload, unknown = self._read_document(
+                    name, maximum=MAX_SNAPSHOT_BYTES, kind="snapshot", context="snapshot",
+                )
+                item = self._decode(payload, snapshot_from_dict, source=name)
             except UnsupportedSchemaVersion as exc:
                 if not valid:
                     raise
@@ -676,6 +881,11 @@ class SnapshotStore:
             except (UnsafeStatePath, OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
                 self.diagnostics.append(f"ignored invalid checkpoint {name}: {exc}")
                 continue
+            if unknown:
+                self.diagnostics.append(
+                    f"checkpoint {name} contains field(s) this build does not understand "
+                    f"({', '.join(unknown)}); it is read-only for this build"
+                )
             valid.append(item)
         if newest_first:
             return valid
@@ -685,9 +895,14 @@ class SnapshotStore:
         valid_names: list[str] = []
         for name in self._checkpoint_names():
             try:
-                payload = self._read_json(name, maximum=MAX_SNAPSHOT_BYTES, kind="snapshot")
-                self._decode(payload, snapshot_from_dict)
+                payload, unknown = self._read_document(
+                    name, maximum=MAX_SNAPSHOT_BYTES, kind="snapshot", context="snapshot",
+                )
+                self._decode(payload, snapshot_from_dict, source=name)
             except (UnsafeStatePath, OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+                continue
+            if unknown:
+                # Never delete a document this build cannot fully represent.
                 continue
             valid_names.append(name)
         removed = False
