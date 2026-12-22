@@ -27,12 +27,21 @@ _ZSH_REPLAY = (
     'builtin cd -- "$1" || exit; shift; '
     # A replay must never inherit the capture plumbing of the shell that
     # requested it: the resumed shell installs its own bridge, and the
-    # replayed command cannot write frames into someone else's session.
+    # replayed command cannot write frames into someone else's session.  The
+    # restore title/profile are held back across the replayed command and
+    # handed to the resumed shell, which is the only shell allowed to report
+    # them: unsetting them outright would lose the captured tab metadata.
+    '__termrecall_saved_title=${TERMRECALL_RESTORE_TITLE-}; '
+    '__termrecall_saved_profile=${TERMRECALL_RESTORE_PROFILE-}; '
+    '__termrecall_keeps_title=${+TERMRECALL_RESTORE_TITLE}; '
+    '__termrecall_keeps_profile=${+TERMRECALL_RESTORE_PROFILE}; '
     'unset TERMRECALL_BRIDGE_FD TERMRECALL_BRIDGE_PID TERMRECALL_SHELL_ID '
     'TERMRECALL_COMMAND_SEQUENCE TERMRECALL_ACTIVE_COMMAND '
     'TERMRECALL_RESTORE_TITLE TERMRECALL_RESTORE_PROFILE; '
     'trap : INT; (exec -- "$@"); replay_status=$?; '
     "[ \"$replay_status\" -eq 0 ] || printf 'termrecall: command exited with status %s\\n' \"$replay_status\" >&2; "
+    '[[ $__termrecall_keeps_title == 1 ]] && export TERMRECALL_RESTORE_TITLE="$__termrecall_saved_title"; '
+    '[[ $__termrecall_keeps_profile == 1 ]] && export TERMRECALL_RESTORE_PROFILE="$__termrecall_saved_profile"; '
     'exec "$0" -i'
 )
 _ZSH_UNPREFIX = 'args=(); for arg; do args+=("${arg:1}"); done; set -- "${args[@]}"; '
