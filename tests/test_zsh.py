@@ -356,3 +356,350 @@ class ZshReconstructionTests(unittest.TestCase):
                 self.assertEqual(tokens, ["/fixture/zsh", "-i"])
                 self.assertEqual(action.level, RestorationLevel.PARTIAL)
                 self.assertIn("recorded command arguments unavailable", action.warnings)
+
+def _replay_tokens(cwd: Path, argv: tuple[str, ...]) -> list[str]:
+    from termrecall.adapters._launch import zsh_launch
+
+    tokens, error = zsh_launch(
+        lambda name: str(ZSH) if name == "zsh" else shutil.which(name),
+        LaunchItem("tab", cwd, None, argv, shell_kind="zsh"),
+        argv,
+    )
+    if error is not None:
+        raise AssertionError(error)
+    return list(tokens)
+
+
+def _show_args_script(directory: Path, *, status: int = 0) -> Path:
+    """A command that reports exactly what it received and where it ran."""
+    script = directory / "show-args"
+    script.write_text(
+        "#!/bin/sh\n"
+        'printf "CWD=%s\\n" "$PWD"\n'
+        'printf "ARGC=%s\\n" "$#"\n'
+        'index=1\n'
+        'for argument in "$@"; do\n'
+        '  printf "ARG%s=[%s]\\n" "$index" "$argument"\n'
+        '  index=$((index + 1))\n'
+        'done\n'
+        'printf "BRIDGE_FD=%s\\n" "${TERMRECALL_BRIDGE_FD-unset}"\n'
+        'printf "SHELL_ID=%s\\n" "${TERMRECALL_SHELL_ID-unset}"\n'
+        'printf "SEQUENCE=%s\\n" "${TERMRECALL_COMMAND_SEQUENCE-unset}"\n'
+        'printf "RESTORE_TITLE=%s\\n" "${TERMRECALL_RESTORE_TITLE-unset}"\n'
+        f"exit {status}\n"
+    )
+    script.chmod(0o700)
+    return script
+
+
+def _replay_environment(fixture: Path, **extra: str) -> dict[str, str]:
+    return {
+        "PATH": f"{fixture}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(fixture),
+        "ZDOTDIR": str(fixture),
+        "TERM": "xterm",
+        "PS1": "replay-fixture> ",
+        "PROMPT_SUBST": "0",
+        "HISTFILE": "/dev/null",
+        **extra,
+    }
+
+
+def _read_pty(fd: int, marker: bytes, output: bytearray, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while marker not in output:
+        if time.monotonic() >= deadline:
+            raise AssertionError(bytes(output).decode(errors="replace"))
+        readable, _, _ = select.select([fd], [], [], 0.1)
+        if not readable:
+            continue
+        try:
+            chunk = os.read(fd, 8192)
+        except OSError:
+            break
+        if not chunk:
+            break
+        output.extend(chunk)
+
+
+def _run_replay_pty(tokens: list[str], env: dict[str, str], *, marker: bytes) -> str:
+    pid, terminal = pty.fork()
+    output = bytearray()
+    if pid == 0:
+        os.execve(tokens[0], tokens, env)
+    status = None
+    try:
+        _read_pty(terminal, marker, output)
+        os.write(terminal, b"exit\n")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            waited, raw = os.waitpid(pid, os.WNOHANG)
+            if waited:
+                status = os.waitstatus_to_exitcode(raw)
+                break
+            time.sleep(0.02)
+    finally:
+        os.close(terminal)
+        if status is None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+    return bytes(output).decode(errors="replace")
+
+
+@unittest.skipUnless(ZSH and Path("/proc/self/stat").exists(),
+                     "Zsh replay evidence requires Zsh and Linux procfs")
+class ZshReplayPtyTests(unittest.TestCase):
+    """The approved argv runs exactly, in the recorded directory, in a real PTY."""
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(
+            tempfile.TemporaryDirectory(prefix="termrecall-zsh-replay-"))).resolve()
+        self.recorded = self.root / "recorded cwd"
+        self.recorded.mkdir()
+        self.fixture = self.root / "zsh-home"
+        self.fixture.mkdir(mode=0o700)
+        (self.fixture / ".zshrc").write_text("print -r -- RESUMED_PROMPT\nPS1='replay-fixture> '\n")
+        self.env = _replay_environment(self.fixture)
+
+    def test_replay_runs_the_approved_argv_in_the_recorded_directory(self):
+        script = _show_args_script(self.root)
+        argv = (str(script), "", "two words", "plain")
+        text = _run_replay_pty(_replay_tokens(self.recorded, argv), self.env, marker=b"RESUMED_PROMPT")
+        self.assertIn(f"CWD={self.recorded}", text)
+        self.assertIn("ARGC=3", text)
+        self.assertIn("ARG1=[]", text)
+        self.assertIn("ARG2=[two words]", text)
+        self.assertIn("ARG3=[plain]", text)
+        self.assertIn("RESUMED_PROMPT", text)
+
+    def test_a_failing_replay_reports_its_status_and_still_opens_a_prompt(self):
+        script = _show_args_script(self.root, status=3)
+        text = _run_replay_pty(_replay_tokens(self.recorded, (str(script),)), self.env,
+                               marker=b"RESUMED_PROMPT")
+        self.assertIn("termrecall: command exited with status 3", text)
+        self.assertIn("RESUMED_PROMPT", text)
+
+    def test_a_headless_replay_is_refused(self):
+        script = _show_args_script(self.root)
+        result = subprocess.run(
+            _replay_tokens(self.recorded, (str(script),)), env=self.env,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("refusing to replay without an interactive terminal", result.stderr)
+        self.assertNotIn("ARGC=", result.stdout)
+        self.assertNotIn("CWD=", result.stdout)
+
+    def test_the_replayed_command_inherits_no_capture_plumbing(self):
+        script = _show_args_script(self.root)
+        env = _replay_environment(
+            self.fixture,
+            TERMRECALL_BRIDGE_FD="9", TERMRECALL_BRIDGE_PID="4242",
+            TERMRECALL_SHELL_ID="a" * 32, TERMRECALL_COMMAND_SEQUENCE="7",
+            TERMRECALL_ACTIVE_COMMAND="7", TERMRECALL_RESTORE_TITLE="Replayed tab",
+        )
+        text = _run_replay_pty(_replay_tokens(self.recorded, (str(script),)), env,
+                               marker=b"RESUMED_PROMPT")
+        self.assertIn("BRIDGE_FD=unset", text)
+        self.assertIn("SHELL_ID=unset", text)
+        self.assertIn("SEQUENCE=unset", text)
+        self.assertIn("RESTORE_TITLE=unset", text)
+
+
+async def _verify_replay_capture(tmp_path: Path, store: SnapshotStore) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    runtime = tmp_path / "run"
+    runtime.mkdir(mode=0o700)
+    fixture = tmp_path / "zsh-home"
+    fixture.mkdir(mode=0o700)
+    _write_bridge(fixture)
+    module_path = ""
+    if ZSH_MODULE_ROOT:
+        module_path = f'module_path=({shlex.quote(ZSH_MODULE_ROOT)} "${{module_path[@]}}")\n'
+    (fixture / ".zshrc").write_text(
+        f"{module_path}PS1='replay-fixture> '\n"
+        f"source {shlex.quote(str(ZSH_HOOK))}\n"
+        "print -r -- RESUMED_PROMPT\n"
+    )
+    env = _zsh_environment(home, runtime, fixture)
+    env.update(
+        TERMRECALL_BRIDGE_FD="9", TERMRECALL_BRIDGE_PID="4242",
+        TERMRECALL_SHELL_ID="a" * 32, TERMRECALL_COMMAND_SEQUENCE="7",
+        TERMRECALL_ACTIVE_COMMAND="7", TERMRECALL_RESTORE_TITLE="Replayed tab",
+    )
+    server = TermRecallServer(
+        runtime / "termrecall/service.sock",
+        os.getuid(),
+        EngineState(Snapshot(1, 0, 0.0, ()), {}, 0),
+        CheckpointManager(store, lambda: server.state.snapshot, time.monotonic, asyncio.sleep),
+        store,
+        home=home,
+    )
+    recorded = tmp_path / "recorded cwd"
+    recorded.mkdir()
+    script = _show_args_script(tmp_path)
+    argv = (str(script), "", "two words")
+    pid, terminal = pty.fork()
+    output = bytearray()
+    if pid == 0:
+        os.execve(_replay_tokens(recorded, argv)[0], _replay_tokens(recorded, argv), env)
+    status = None
+    try:
+        await server.start()
+        await _read_until(terminal, b"RESUMED_PROMPT", output)
+        text = bytes(output).decode(errors="replace")
+        assert f"CWD={recorded}" in text, text
+        assert "ARGC=2" in text, text
+        assert "ARG1=[]" in text, text
+        assert "ARG2=[two words]" in text, text
+        assert "BRIDGE_FD=unset" in text, text
+        assert "SHELL_ID=unset" in text, text
+        assert "RESTORE_TITLE=unset" in text, text
+
+        # The resumed shell registers a session of its own: live capture is back.
+        await _wait_for(lambda: any(s.identity.pid == pid for s in server.state.snapshot.shells))
+        (resumed,) = [s for s in server.state.snapshot.shells if s.identity.pid == pid]
+        assert resumed.shell_id != "a" * 32, resumed.shell_id
+        assert resumed.shell_kind == "zsh"
+        # The replay itself was never recorded as a new observation.
+        assert all(shell.command is None for shell in server.state.snapshot.shells), \
+            [shell.command for shell in server.state.snapshot.shells]
+        # The restore title survived the replay and reached the resumed shell.
+        await _wait_for(lambda: any(
+            s.identity.pid == pid and s.title == "Replayed tab"
+            for s in server.state.snapshot.shells
+        ))
+
+        os.write(terminal, b"sleep 0.6; printf 'resumed-capture-ok\\n'\n")
+        await _wait_for(lambda: any(
+            s.identity.pid == pid and s.command is not None and s.command.sequence == 1
+            for s in server.state.snapshot.shells
+        ))
+        resumed = next(s for s in server.state.snapshot.shells if s.identity.pid == pid)
+        assert "resumed-capture-ok" in resumed.command.display, resumed.command.display
+        # A line the scanner cannot prove records no argv, even here.
+        assert resumed.command.argv is None, resumed.command.argv
+        assert all("show-args" not in (shell.command.display if shell.command else "")
+                   for shell in server.state.snapshot.shells)
+
+        os.write(terminal, b"exit\n")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            waited, raw_status = os.waitpid(pid, os.WNOHANG)
+            if waited:
+                status = os.waitstatus_to_exitcode(raw_status)
+                break
+            await asyncio.sleep(0.02)
+    finally:
+        os.close(terminal)
+        if status is None:
+            try:
+                os.kill(pid, signal.SIGHUP)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+        await server.close()
+
+
+@unittest.skipUnless(ZSH and shutil.which("cc") and Path("/proc/self/stat").exists(),
+                     "Zsh replay capture requires Zsh, a C compiler and Linux procfs")
+class ZshReplayCaptureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_replay_is_not_captured_and_capture_resumes_at_the_prompt(self):
+        with tempfile.TemporaryDirectory(prefix="termrecall-zsh-replay-") as root:
+            with SnapshotStore(Path(root) / "state") as store:
+                await _verify_replay_capture(Path(root), store)
+
+
+@unittest.skipUnless(ZSH, "the Zsh hook frame test requires Zsh")
+class ZshHookFrameTests(unittest.TestCase):
+    """Every frame the hook writes must be valid JSON and carry exact words.
+
+    A malformed frame is dropped silently by the bridge, which loses the whole
+    command, so this is checked directly against a real Zsh rather than only
+    through the service.
+    """
+
+    def _frames(self, lines: list[str]) -> list[dict]:
+        import json
+
+        fixture = Path(self.enterContext(
+            tempfile.TemporaryDirectory(prefix="termrecall-zsh-frames-"))).resolve()
+        module_path = ""
+        if ZSH_MODULE_ROOT:
+            module_path = f'module_path=({shlex.quote(ZSH_MODULE_ROOT)} "${{module_path[@]}}")\n'
+        script = (
+            module_path
+            + f"source {shlex.quote(str(ZSH_HOOK))}\n"
+            + "__termrecall_queue() { print -r -- \"FRAME:$1\"; }\n"
+            + "for line in \"$@\"; do __termrecall_preexec \"$line\"; done\n"
+        )
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(fixture),
+            "ZDOTDIR": str(fixture),
+            "TERM": "xterm",
+            "GNOME_TERMINAL_SCREEN": "fixture",
+            "TERMRECALL_BRIDGE_PID": "placeholder",
+            "TERMRECALL_SHELL_ID": "a" * 32,
+            "TERMRECALL_COMMAND_SEQUENCE": "0",
+        }
+        result = subprocess.run(
+            [str(ZSH), "-f", "-i", "-c", script, "zsh", *lines],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        frames = []
+        for line in result.stdout.splitlines():
+            if not line.startswith("FRAME:"):
+                continue
+            try:
+                frames.append(json.loads(line[len("FRAME:"):]))
+            except ValueError as exc:
+                self.fail(f"hook wrote a malformed frame {line!r}: {exc}")
+        return frames
+
+    def test_a_literal_line_is_captured_with_its_exact_words(self):
+        (frame,) = self._frames(["printf hello '' 'two words'"])
+        self.assertEqual(frame["type"], "command_started")
+        self.assertEqual(frame["command_sequence"], 1)
+        self.assertEqual(frame["command"], "printf hello '' 'two words'")
+        self.assertEqual(frame["argv"], ["printf", "hello", "", "two words"])
+
+    def test_every_captured_line_produces_one_valid_frame(self):
+        lines = [
+            "printf hello",
+            "printf hello '' 'two words'",
+            'printf "quoted arg" plain',
+            "printf a\\ b",
+            "sleep 0.4; printf 'native-command-ok\\n' >&2; false",
+            "printf $HOME",
+            "printf *",
+        ]
+        frames = self._frames(lines)
+        self.assertEqual(len(frames), len(lines))
+        self.assertEqual([frame["command"] for frame in frames], lines)
+        self.assertEqual([frame["command_sequence"] for frame in frames],
+                         list(range(1, len(lines) + 1)))
+
+    def test_an_expanding_line_reports_the_words_the_shell_derived(self):
+        # The shell reports the line as typed; the service refuses it because
+        # it cannot prove those words from the text.
+        (frame,) = self._frames(["printf $HOME"])
+        self.assertEqual(frame["argv"], ["printf", "$HOME"])
+        from termrecall.zsh_argv import ZshArgvError, verify_zsh_argv
+
+        with self.assertRaises(ZshArgvError):
+            verify_zsh_argv(frame["command"], frame["argv"])
+
+    def test_a_line_the_hook_cannot_encode_is_not_queued(self):
+        self.assertEqual(self._frames(["printf a\x01b"]), [])

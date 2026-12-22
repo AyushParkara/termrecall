@@ -52,7 +52,9 @@ if [[ -o interactive ]] && [[ ${ZSH_SUBSHELL:-0} == 0 ]] && [[ -z ${__termrecall
                 unset __termrecall_active_sequence
                 return 0
             }
-            local __termrecall_frame="{\"schema_version\":1,\"type\":\"command_started\",\"shell_id\":\"$TERMRECALL_SHELL_ID\",\"command_sequence\":$__termrecall_active_sequence,\"command\":$TERMRECALL_JSON_RESULT}"
+            # The frame is built without its closing brace: both branches below
+            # append exactly one, so a frame is never sent with two.
+            local __termrecall_frame="{\"schema_version\":1,\"type\":\"command_started\",\"shell_id\":\"$TERMRECALL_SHELL_ID\",\"command_sequence\":$__termrecall_active_sequence,\"command\":$TERMRECALL_JSON_RESULT"
             # Record the words Zsh itself derived for this line.  The service
             # only accepts an argv that an independent literal tokenization
             # of the same text reproduces, so a line that expands in any way
