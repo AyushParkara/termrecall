@@ -353,7 +353,7 @@ class RefusalTests(BindingFixture):
 
 class MalformedIdentifierTests(BindingFixture):
     def test_unusable_thread_ids_are_rejected(self):
-        for thread_id in ("thread/a", "..", ".", "x" * 257, "thread a", "thread\nb"):
+        for thread_id in ("thread/a", "..", ".", "x" * 513, "thread a", "thread\nb"):
             with self.subTest(thread_id=thread_id):
                 reader = StubEvidence({4242: evidence(987654, thread_id)})
                 state = FakeState(threads={thread_id: ThreadState.ACTIVE})
@@ -366,7 +366,7 @@ class MalformedIdentifierTests(BindingFixture):
 
     def test_unusable_environment_id_is_rejected(self):
         reader = StubEvidence({4242: evidence(987654, THREAD_A)})
-        for environment in ("..", ".", "env/01", "x" * 257, "env 01"):
+        for environment in ("..", ".", "env/01", "x" * 513, "env 01"):
             with self.subTest(environment=environment):
                 state = FakeState(environment=environment, threads={THREAD_A: ThreadState.ACTIVE})
                 result = bind_observation(

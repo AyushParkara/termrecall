@@ -40,7 +40,7 @@ class T3ThreadReferenceTests(unittest.TestCase):
             prefix + "env/../thread",
             prefix + "env/..",
             prefix + "env/thread%2Fother",
-            prefix + "env/" + "x" * 257,
+            prefix + "env/" + "x" * 513,
         ):
             with self.subTest(link=link):
                 with self.assertRaises(ValueError):
@@ -60,10 +60,16 @@ class T3ThreadReferenceTests(unittest.TestCase):
     def test_rejects_malformed_and_unsafe_encodings(self):
         prefix = "https://app.t3.codes/threads/env/"
         for thread in ("thread%2Fother", "thread%ZZ", "thread%", "thread%2", "thread%20x",
-                       "thread%0Ax", "thread%C3%A9", "..%2Fetc", "%2E%2E", "x" * 257):
+                       "thread%0Ax", "thread%C3%A9", "..%2Fetc", "%2E%2E", "x" * 513):
             with self.subTest(thread=thread):
                 with self.assertRaises(ValueError):
                     parse_t3_thread_link(prefix + thread)
+
+    def test_accepts_a_full_length_identifier(self):
+        reference = T3ThreadReference("env", "x" * 512)
+        self.assertEqual(parse_t3_thread_link(reference.url), reference)
+        with self.assertRaises(ValueError):
+            T3ThreadReference("env", "x" * 513)
 
     def test_ids_that_differ_only_by_encoding_stay_distinct(self):
         first = parse_t3_thread_link("https://app.t3.codes/threads/env/thread%3Aa")
