@@ -27,12 +27,10 @@ Binding is data only: nothing here opens a browser or launches anything.
 
 Known limitation
 ----------------
-T3 records thread ids that :class:`~termrecall.t3_reference.T3ThreadReference`
-cannot represent; observed live, most real ids contain ``:`` and ``%``. Such an
-instance is refused with :attr:`RefusalReason.MALFORMED_THREAD_ID` and a
-diagnostic saying whether T3 state still records the thread, because the
-product's reference type is shared with the existing thread commands and this
-module must not change what they accept.
+A thread id that the product's own
+:class:`~termrecall.t3_reference.T3ThreadReference` cannot represent is refused
+with :attr:`RefusalReason.MALFORMED_THREAD_ID` and a diagnostic saying whether
+T3 state still records the thread.
 """
 
 from collections.abc import Callable, Sequence
@@ -57,7 +55,7 @@ from termrecall.lifecycle_fs import (
 from termrecall.processes import (
     ProcessFilesystemError, ProcessInspectionError, _read_process_stat, read_process_start_time,
 )
-from termrecall.t3_reference import T3ThreadReference
+from termrecall.t3_reference import T3ThreadReference, is_thread_identifier
 
 _MAX_BYTES = 262_144
 _MAX_BINDINGS = 256
@@ -68,7 +66,6 @@ _MAX_DETAIL_CHARS = 200
 _MAX_ANCESTORS = 48
 _THREAD_ID_VARIABLE = b"T3CODE_THREAD_ID="
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-_IDENTIFIER = re.compile(r"[A-Za-z0-9._~-]{1,256}", re.ASCII)
 
 
 class RefusalReason(StrEnum):
@@ -474,7 +471,7 @@ class SqliteT3State(T3StateReader):
             raise StateUnavailable(
                 RefusalReason.ENVIRONMENT_ID_UNAVAILABLE, f"{path} is not ASCII"
             ) from exc
-        if _IDENTIFIER.fullmatch(value) is None or value in (".", ".."):
+        if not is_thread_identifier(value):
             raise StateUnavailable(
                 RefusalReason.ENVIRONMENT_ID_UNAVAILABLE, f"{path} does not hold a usable environment id"
             )
@@ -538,15 +535,14 @@ def _liveness(key: InstanceKey, current_boot_id: str, evidence_reader: EvidenceR
 def _unrepresentable(state_reader: T3StateReader, environment_id: object, thread_id: object) -> str:
     """Say which identifier cannot form a reference, and whether T3 still records it.
 
-    T3 records thread ids that the product's own
-    :class:`~termrecall.t3_reference.T3ThreadReference` cannot represent (real
-    ids contain ``:`` and ``%``). Such an instance is refused, but the
-    diagnostic must show that the refusal is a representability limit rather
-    than missing provider evidence.
+    An identifier that the product's reference type cannot represent (for
+    example one carrying a slash, whitespace or a control character) is
+    refused, but the diagnostic must show that the refusal is a
+    representability limit rather than missing provider evidence.
     """
     unusable = [
         name for name, value in (("thread id", thread_id), ("environment id", environment_id))
-        if not isinstance(value, str) or _IDENTIFIER.fullmatch(value) is None
+        if not is_thread_identifier(value)
     ]
     recorded = ""
     if isinstance(thread_id, str) and thread_id:
