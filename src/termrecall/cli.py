@@ -160,6 +160,17 @@ def build_parser() -> argparse.ArgumentParser:
     t3_forget = commands.add_parser("forget-t3-thread", help="remove a locally saved T3 Code thread link")
     t3_forget.add_argument("url", help="exact saved T3 Code thread URL")
     commands.add_parser("t3-threads", help="list locally saved T3 Code thread links")
+    t3_bindings = commands.add_parser(
+        "t3-bindings", help="show verified T3 thread bindings and the refusals recorded for observed agents")
+    t3_bindings.add_argument("--json", action="store_true", help="print the stored bindings and refusals as JSON")
+    t3_bind = commands.add_parser(
+        "t3-bind", help="bind observed agent processes to provider-verified T3 threads (data only)")
+    t3_bind.add_argument("--dry-run", action="store_true", help="show the decisions without writing the bindings file")
+    t3_bind.add_argument("--json", action="store_true", help="print the decisions as JSON")
+    t3_unbind = commands.add_parser(
+        "t3-unbind", help="release the stored bindings for one exact T3 Code thread link")
+    t3_unbind.add_argument("url", help="URL copied using T3 Code’s Copy thread link action")
+    t3_unbind.add_argument("--dry-run", action="store_true", help="show what would be released without writing")
     tmux = commands.add_parser("attach-tmux", help="review and attach to one surviving tmux session")
     tmux.add_argument("--socket", required=True, help="absolute path to the existing tmux socket")
     tmux.add_argument("--session", required=True, help="exact tmux session ID, such as '$1'")
@@ -178,7 +189,21 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--autostart", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore)
     setup.add_argument("--chooser", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore)
     setup.add_argument("--layout", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore)
+    setup.add_argument("--launchd", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore,
+                       help="register or disable the opt-in macOS LaunchAgent (never implicit)")
+    setup.add_argument("--zsh", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore,
+                       help="install or remove the standalone Zsh capture hook (no installer manifest needed)")
+    setup.add_argument("--bash-hook", choices=("enable", "disable", "preserve"), default="preserve", action=_UniqueStore,
+                       help="install or remove the standalone Bash capture hook (no installer manifest needed)")
+    setup.add_argument("--executable", help="absolute path to the termrecall executable used by the LaunchAgent")
     setup.add_argument("--dry-run", action="store_true", help="render the integration plan without writing")
+    launchd_command = commands.add_parser(
+        "launchd", help="register, disable, remove, or inspect the opt-in macOS LaunchAgent"
+    )
+    launchd_command.add_argument("setting", choices=("enable", "disable", "remove", "status"))
+    launchd_command.add_argument("--executable", help="absolute path to the termrecall executable (defaults to PATH lookup)")
+    launchd_command.add_argument("--no-load", action="store_true",
+                                 help="write the plist without asking launchctl to load it now")
     autostart = commands.add_parser("autostart", help="enable or disable the Cinnamon autostart entry")
     autostart.add_argument("setting", choices=("enable", "disable"))
     uninstall = commands.add_parser("uninstall", help="remove installed TermRecall integrations and application")
@@ -366,6 +391,148 @@ def _open_t3_thread(url: str, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> 
     return EXIT_FAILURE
 
 
+def _t3_binding_row(binding) -> dict:
+    return {
+        "boot_id": binding.instance.boot_id,
+        "pid": binding.instance.pid,
+        "start_time": binding.instance.start_time,
+        "tool": binding.tool,
+        "environment_id": binding.reference.environment_id,
+        "thread_id": binding.reference.thread_id,
+        "url": binding.reference.url,
+        "bound_at": binding.bound_at.isoformat(),
+    }
+
+
+def _t3_refusal_row(refusal) -> dict:
+    return {
+        "boot_id": refusal.instance.boot_id,
+        "pid": refusal.instance.pid,
+        "start_time": refusal.instance.start_time,
+        "tool": refusal.tool,
+        "reason": refusal.reason.value,
+        "detail": refusal.detail,
+        "recorded_at": refusal.recorded_at.isoformat(),
+    }
+
+
+def _t3_bindings(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    """Inspect, apply, or explicitly release verified T3 thread bindings.
+
+    Data only: nothing here opens a browser, launches a process, or changes
+    what ``open-t3-thread`` does.
+    """
+    from datetime import datetime, timezone
+
+    from termrecall.lifecycle_fs import UnsafeLifecyclePath
+    from termrecall.t3_binding import (
+        BindingStateError, T3Binding, T3Refusal, bind_observation, binding_path,
+        load_binding_state, release_thread_binding,
+    )
+    from termrecall.t3_reference import parse_t3_thread_link
+
+    path = binding_path()
+
+    if args.command == "t3-bindings":
+        try:
+            state = load_binding_state(path)
+        except (BindingStateError, OSError, UnsafeLifecyclePath) as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_FAILURE
+        if args.json:
+            print(json.dumps({
+                "bindings": [_t3_binding_row(binding) for binding in state.bindings],
+                "refusals": [_t3_refusal_row(refusal) for refusal in state.refusals],
+            }), file=stdout)
+            return EXIT_OK
+        if not state.bindings and not state.refusals:
+            print("No verified T3 thread bindings recorded.", file=stdout)
+        for binding in state.bindings:
+            print(
+                f"bound   pid {binding.instance.pid} ({binding.tool}) · {binding.reference.url} "
+                f"· since {binding.bound_at.isoformat()}",
+                file=stdout,
+            )
+        for refusal in state.refusals:
+            print(
+                f"refused pid {refusal.instance.pid} ({refusal.tool}) · {refusal.reason.value} · {refusal.detail}",
+                file=stdout,
+            )
+        return EXIT_OK
+
+    if args.command == "t3-unbind":
+        try:
+            reference = parse_t3_thread_link(args.url)
+            released = release_thread_binding(path, reference, dry_run=args.dry_run)
+        except (BindingStateError, OSError, ValueError, UnsafeLifecyclePath) as exc:
+            print(f"error: {exc}", file=stderr)
+            return EXIT_FAILURE
+        if not released:
+            print("No stored binding matches that T3 thread.", file=stdout)
+            return EXIT_OK
+        verb = "Would release" if args.dry_run else "Released"
+        print(f"{verb} {len(released)} stored binding(s) for {reference.url}", file=stdout)
+        for binding in released:
+            print(f"  pid {binding.instance.pid} ({binding.tool})", file=stdout)
+        return EXIT_OK
+
+    from termrecall.agent_inventory import live_agent_instances
+    from termrecall.agent_snapshot import AgentSnapshot
+    from termrecall.paths import read_boot_id
+
+    try:
+        observation = AgentSnapshot(read_boot_id(), datetime.now(timezone.utc), live_agent_instances())
+    except (OSError, NotImplementedError, ValueError) as exc:
+        print(f"error: {exc}", file=stderr)
+        return EXIT_FAILURE
+    result = bind_observation(observation, dry_run=args.dry_run)
+
+    if args.json:
+        print(json.dumps({
+            "persisted": result.persisted,
+            "dry_run": result.dry_run,
+            "error": result.error,
+            "decisions": [
+                {"outcome": "bound", **_t3_binding_row(decision)} if isinstance(decision, T3Binding)
+                else {"outcome": "refused", **_t3_refusal_row(decision)}
+                for decision in result.decisions
+            ],
+            "bindings": [_t3_binding_row(binding) for binding in result.bindings],
+            "refusals": [_t3_refusal_row(refusal) for refusal in result.refusals],
+            "pruned": [_t3_binding_row(binding) for binding in result.pruned],
+            "rejected": [{
+                "index": rejection.index, "tool": rejection.tool,
+                "reason": rejection.reason.value, "detail": rejection.detail,
+            } for rejection in result.rejected],
+        }), file=stdout)
+    else:
+        for decision in result.decisions:
+            if isinstance(decision, T3Binding):
+                print(
+                    f"bound   pid {decision.instance.pid} ({decision.tool}) · {decision.reference.url}",
+                    file=stdout,
+                )
+            elif isinstance(decision, T3Refusal):
+                print(
+                    f"refused pid {decision.instance.pid} ({decision.tool}) · "
+                    f"{decision.reason.value} · {decision.detail}",
+                    file=stdout,
+                )
+        for rejection in result.rejected:
+            print(f"rejected row {rejection.index} ({rejection.tool}) · {rejection.reason.value} · {rejection.detail}",
+                  file=stdout)
+        for binding in result.pruned:
+            print(f"pruned  pid {binding.instance.pid} ({binding.tool}) · {binding.reference.url}", file=stdout)
+        if not result.decisions and not result.rejected:
+            print("No agent processes observed.", file=stdout)
+        if result.dry_run:
+            print("Dry run: no bindings file was written.", file=stdout)
+    if not result.persisted and not result.dry_run:
+        print(f"error: {result.error}", file=stderr)
+        return EXIT_REFUSED
+    return EXIT_OK
+
+
 def _watch_agent_observations(interval: int) -> int:
     from termrecall.agent_snapshot import collect_observation
 
@@ -438,6 +605,37 @@ def _live(stdout: TextIO, stderr: TextIO, *, list_tabs: bool = False) -> int:
             label = " (live only)" if shell.adapter == "yakuake" else ""
             print(f"  {shell.adapter}{label} · PID {shell.identity.pid} · {shell.cwd} · Foreground: {row.foreground}", file=stdout)
     return EXIT_OK
+
+
+def _print_ownership(args: argparse.Namespace, snapshot: object, stdout: TextIO) -> None:
+    """Show ownership classification. Display only; it never authorizes a launch."""
+    from termrecall.ownership import classify_recorded, live_ownership
+    from termrecall.paths import read_boot_id
+
+    if args.previous_boot or args.last or args.save:
+        try:
+            current_boot: str | None = read_boot_id()
+        except (OSError, ValueError, NotImplementedError):
+            current_boot = None
+        rows = tuple(
+            classify_recorded(row, recorded_boot_id=getattr(snapshot, "boot_id", None),
+                              current_boot_id=current_boot)
+            for row in getattr(snapshot, "rows", ())
+        )
+        heading = "Ownership of the recorded observation (not live; never authorizes a launch)"
+    else:
+        try:
+            rows = live_ownership(extra_process_names=args.process_name or ())
+        except (OSError, NotImplementedError, ValueError) as exc:
+            print(f"Ownership classification unavailable: {exc}", file=stdout)
+            return
+        heading = "Ownership classification from an independent read-only scan (never authorizes a launch)"
+    print(f"{heading}: {len(rows)}", file=stdout)
+    for row in rows:
+        print(f"  {row.describe()}", file=stdout)
+        print(f"    reason: {row.reason}", file=stdout)
+        for line in row.evidence:
+            print(f"    · {line}", file=stdout)
 
 
 def _print_tty_rows(sessions: tuple[TTYSession, ...], stdout: TextIO) -> None:
@@ -1473,6 +1671,82 @@ def _doctor(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     return EXIT_OK
 
 
+def _print_result(label: str, result: object, stdout: TextIO, stderr: TextIO) -> None:
+    for message in getattr(result, "messages", ()):
+        print(f"{label}: {message}", file=stdout)
+    for warning in getattr(result, "warnings", ()):
+        print(f"{label}: {warning}", file=stderr)
+
+
+def _launchd(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    """Explicit opt-in LaunchAgent control; never runs unless the user asked."""
+    from termrecall.launchd import LaunchdError, disable, install, remove, status
+
+    home = Path(os.environ.get("HOME") or Path.home())
+    try:
+        if args.setting == "status":
+            state = status(home)
+            print(f"launchd: {state.state}: {state.path}", file=stdout)
+            print(f"  {state.detail}", file=stdout)
+            return EXIT_WARNING if state.state in {"foreign", "unsafe"} else EXIT_OK
+        if args.setting == "enable":
+            result = install(home, args.executable, load=not args.no_load)
+        elif args.setting == "disable":
+            result = disable(home)
+        else:
+            result = remove(home)
+    except LaunchdError as exc:
+        print(f"error: launchd: {exc}", file=stderr)
+        return EXIT_REFUSED
+    _print_result("launchd", result, stdout, stderr)
+    return EXIT_OK
+
+
+def _standalone_setup(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    """Apply the manifest-free integrations requested on the command line."""
+    from termrecall.launchd import LaunchdError
+    from termrecall.launchd import disable as launchd_disable
+    from termrecall.launchd import install as launchd_install
+    from termrecall.shell_hooks import ShellHookError
+    from termrecall.shell_hooks import disable as hook_disable
+    from termrecall.shell_hooks import enable as hook_enable
+
+    home = Path(os.environ.get("HOME") or Path.home())
+    dry_run = bool(getattr(args, "dry_run", False))
+    code = EXIT_OK
+
+    launchd_state = getattr(args, "launchd", "preserve")
+    if launchd_state != "preserve":
+        try:
+            if launchd_state == "enable":
+                result = launchd_install(
+                    home, getattr(args, "executable", None), load=True, dry_run=dry_run
+                )
+            else:
+                result = launchd_disable(home, dry_run=dry_run)
+        except LaunchdError as exc:
+            print(f"error: launchd: {exc}", file=stderr)
+            code = max(code, EXIT_REFUSED)
+        else:
+            _print_result("launchd", result, stdout, stderr)
+
+    for flag, shell in (("zsh", "zsh"), ("bash_hook", "bash")):
+        state = getattr(args, flag, "preserve")
+        if state == "preserve":
+            continue
+        try:
+            if state == "enable":
+                result = hook_enable(shell, home, os.environ, dry_run=dry_run)
+            else:
+                result = hook_disable(shell, home, os.environ, dry_run=dry_run)
+        except ShellHookError as exc:
+            print(f"error: {shell} hook: {exc}", file=stderr)
+            code = max(code, EXIT_REFUSED)
+        else:
+            _print_result(f"{shell} hook", result, stdout, stderr)
+    return code
+
+
 def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
     parser = build_parser()
     try:
@@ -1493,18 +1767,35 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
             print(f"error: {exc}", file=stderr)
             return EXIT_FAILURE
         return EXIT_OK
+    if args.command == "launchd":
+        return _launchd(args, stdout, stderr)
     if args.command == "setup":
         from termrecall.installer import run_integration_setup
         from termrecall.installer_contract import DesiredState, IntegrationSetupRequest
 
-        request = IntegrationSetupRequest(
-            dry_run=args.dry_run,
-            bash=DesiredState(args.bash),
-            autostart=DesiredState(args.autostart),
-            chooser=DesiredState(args.chooser),
-            layout=DesiredState(args.layout),
+        standalone = {
+            "launchd": getattr(args, "launchd", "preserve"),
+            "zsh": getattr(args, "zsh", "preserve"),
+            "bash_hook": getattr(args, "bash_hook", "preserve"),
+        }
+        standalone_requested = any(value != "preserve" for value in standalone.values())
+        legacy_requested = any(
+            getattr(args, name) != "preserve" for name in ("bash", "autostart", "chooser", "layout")
         )
-        return run_integration_setup(request, stdout, stderr)
+        code = EXIT_OK
+        if standalone_requested:
+            code = _standalone_setup(args, stdout, stderr)
+        if legacy_requested or not standalone_requested:
+            request = IntegrationSetupRequest(
+                dry_run=args.dry_run,
+                bash=DesiredState(args.bash),
+                autostart=DesiredState(args.autostart),
+                chooser=DesiredState(args.chooser),
+                layout=DesiredState(args.layout),
+            )
+            legacy = run_integration_setup(request, stdout, stderr)
+            code = legacy if not standalone_requested else max(code, legacy)
+        return code
     if args.command == "autostart":
         from termrecall.installer import run_autostart
 
@@ -1609,6 +1900,8 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
             print(f"error: {exc}", file=stderr)
             return EXIT_FAILURE
         return EXIT_OK
+    if args.command in {"t3-bind", "t3-bindings", "t3-unbind"}:
+        return _t3_bindings(args, stdout, stderr)
     if args.command == "live":
         return _live(stdout, stderr, list_tabs=True)
     if args.command == "ttys":
@@ -1637,6 +1930,7 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
             print("--watch interval must be between 5 and 3600 seconds", file=stderr)
             return EXIT_REFUSED
         options = {"extra_process_names": args.process_name} if args.process_name else {}
+        snapshot = None
         try:
             if args.collect:
                 collect_observation()
@@ -1677,6 +1971,7 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         print(f"{label}: {len(instances)} (not resumable sessions)", file=stdout)
         for instance in instances:
             print(f"  {instance.tool} · PID {instance.pid} · {instance.origin.label} · {instance.attachment}", file=stdout)
+        _print_ownership(args, snapshot, stdout)
         if args.previous_boot:
             if snapshot.tty_rows is None:
                 print("Controlling TTY sessions were not recorded in this observation.", file=stdout)

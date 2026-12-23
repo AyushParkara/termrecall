@@ -46,6 +46,42 @@ class T3ThreadReferenceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parse_t3_thread_link(link)
 
+    def test_accepts_real_thread_ids_with_colons_and_percent(self):
+        for raw, link in (
+            ("thread:delegated-task:command", "https://app.t3.codes/threads/env/thread%3Adelegated-task%3Acommand"),
+            ("thread%3Amcp", "https://app.t3.codes/threads/env/thread%253Amcp"),
+            ("thread%25", "https://app.t3.codes/threads/env/thread%2525"),
+        ):
+            with self.subTest(raw=raw):
+                reference = parse_t3_thread_link(link)
+                self.assertEqual(reference.thread_id, raw)
+                self.assertEqual(parse_t3_thread_link(reference.url), reference)
+
+    def test_rejects_malformed_and_unsafe_encodings(self):
+        prefix = "https://app.t3.codes/threads/env/"
+        for thread in ("thread%2Fother", "thread%ZZ", "thread%", "thread%2", "thread%20x",
+                       "thread%0Ax", "thread%C3%A9", "..%2Fetc", "%2E%2E", "x" * 257):
+            with self.subTest(thread=thread):
+                with self.assertRaises(ValueError):
+                    parse_t3_thread_link(prefix + thread)
+
+    def test_ids_that_differ_only_by_encoding_stay_distinct(self):
+        first = parse_t3_thread_link("https://app.t3.codes/threads/env/thread%3Aa")
+        second = parse_t3_thread_link("https://app.t3.codes/threads/env/thread%253Aa")
+        self.assertNotEqual(first, second)
+        self.assertEqual(first.thread_id, "thread:a")
+        self.assertEqual(second.thread_id, "thread%3Aa")
+
+    def test_cli_opens_a_real_shaped_link_as_a_parsable_url(self):
+        link = "https://app.t3.codes/threads/env-01/thread%3Arun%3A1"
+        stdin = Mock()
+        stdin.isatty.return_value = True
+        stdin.readline.return_value = "yes\n"
+        with patch("webbrowser.open", return_value=True) as opener:
+            self.assertEqual(run(["open-t3-thread", link], stdin, io.StringIO(), io.StringIO()), EXIT_OK)
+        opened = opener.call_args.args[0]
+        self.assertEqual(parse_t3_thread_link(opened).thread_id, "thread:run:1")
+
     def test_direct_construction_validates_identifiers(self):
         with self.assertRaises(ValueError):
             T3ThreadReference("env", "thread?prompt=text")
@@ -108,6 +144,13 @@ class T3BookmarkTests(unittest.TestCase):
         self.assertTrue(forget_t3_bookmark(self.path, self.first))
         self.assertFalse(forget_t3_bookmark(self.path, self.first))
         self.assertEqual(list_t3_bookmarks(self.path), (T3Bookmark(self.second, "Second environment"),))
+
+    def test_bookmarks_round_trip_encoded_references(self):
+        reference = T3ThreadReference("env-01", "thread:run%3A1")
+        remember_t3_bookmark(self.path, T3Bookmark(reference, "Encoded"))
+        self.assertEqual(list_t3_bookmarks(self.path), (T3Bookmark(reference, "Encoded"),))
+        self.assertTrue(forget_t3_bookmark(self.path, reference))
+        self.assertEqual(list_t3_bookmarks(self.path), ())
 
     def test_cli_reads_saved_references_without_opening_threads(self):
         with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root)}), patch("webbrowser.open") as opener:
