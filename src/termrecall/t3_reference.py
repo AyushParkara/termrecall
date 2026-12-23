@@ -9,8 +9,8 @@ _THREAD_LINK_PREFIX = "https://app.t3.codes/threads/"
 # Real T3 thread ids carry ':' and '%', so a Copy thread link percent-encodes
 # them. The decoded identifier may therefore hold those two characters, and
 # nothing else that could change the meaning of the link.
-_IDENTIFIER = re.compile(r"[A-Za-z0-9._~:%-]{1,256}", re.ASCII)
-_MAX_IDENTIFIER_LENGTH = 256
+_IDENTIFIER = re.compile(r"[A-Za-z0-9._~:%-]{1,512}", re.ASCII)
+_MAX_IDENTIFIER_LENGTH = 512
 # An encoded identifier is at most three characters per decoded character.
 _MAX_LINK_LENGTH = len(_THREAD_LINK_PREFIX) + 2 * (3 * _MAX_IDENTIFIER_LENGTH) + 1
 _ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
