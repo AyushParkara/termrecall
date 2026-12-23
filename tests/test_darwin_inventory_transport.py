@@ -173,6 +173,18 @@ class DarwinInventoryTransportTests(unittest.TestCase):
                     invoke(helper, timeout=5)
                 decoder.assert_not_called()
 
+    def test_cleanup_permission_error_never_masks_the_transport_error(self):
+        # macOS can refuse killpg with EPERM once the helper's group is gone or
+        # no longer signalable. Cleanup must stay best effort so the error that
+        # actually explains the failure is the one the caller sees.
+        helper = self.helper(
+            f'sys.stdout.buffer.write({_BOOT!r} + b" " * (128 - {len(_BOOT)} + 1))',
+        )
+        with patch.object(transport.os, 'killpg',
+                          side_effect=PermissionError(1, 'Operation not permitted')):
+            with self.assertRaisesRegex(transport._DarwinInventoryTransportError, 'stdout byte limit'):
+                transport._read_boot_id(helper, timeout=5)
+
     def test_stderr_limit_is_inclusive(self):
         helper = self.helper(f'os.write(1, {_EMPTY!r})\nsys.stderr.buffer.write(b"x" * 65536)')
         self.assertEqual(transport._scan_processes(helper), ())
