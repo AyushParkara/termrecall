@@ -364,7 +364,7 @@ class LaunchdRegistrationTests(unittest.TestCase):
         return code, stdout.getvalue(), stderr.getvalue()
 
     def test_setup_launchd_enable_is_explicit_and_needs_no_manifest(self):
-        code, out, err = self._cli(["setup", "--launchd", "enable"])
+        code, out, err = self._cli(["setup", "--launchd", "enable", "--executable", str(self.executable)])
         self.assertEqual(code, 0, err)
         self.assertIn("Registered the TermRecall LaunchAgent", out)
         self.assertTrue(self.path.is_file())
@@ -377,7 +377,7 @@ class LaunchdRegistrationTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_setup_launchd_dry_run_writes_nothing(self):
-        code, out, err = self._cli(["setup", "--launchd", "enable", "--dry-run"])
+        code, out, err = self._cli(["setup", "--launchd", "enable", "--dry-run", "--executable", str(self.executable)])
         self.assertEqual(code, 0, err)
         self.assertIn("would", out)
         self.assertFalse(self.path.exists())
