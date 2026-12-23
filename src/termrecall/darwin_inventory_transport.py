@@ -148,7 +148,11 @@ def _run_helper(
                     # Once wait() has reaped the leader, do not signal that ID.
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, PermissionError):
+                        # Cleanup is best effort. The group may already be gone,
+                        # or the OS may refuse the signal once it is no longer
+                        # ours to signal. Never let that replace the error that
+                        # actually explains the failure.
                         pass
                     finally:
                         try:
