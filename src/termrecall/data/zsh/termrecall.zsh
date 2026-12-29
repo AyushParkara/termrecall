@@ -139,7 +139,9 @@ if [[ -o interactive ]] && [[ ${ZSH_SUBSHELL:-0} == 0 ]] && [[ -z ${__termrecall
             words=(${(z)line}) || return 1
             (( ${#words} )) || return 1
             argv=("${(@Q)words}") || return 1
-            (( ${#argv} )) || return 1
+            # Match the bridge's MAX_ARGV_ITEMS limit so a large argv still
+            # produces the ordinary command_started frame.
+            (( ${#argv} >= 1 && ${#argv} <= 64 )) || return 1
             local executable=${argv[1]}
             builtin zmodload -i zsh/parameter || return 1
             (( ! ${+functions[$executable]} && ! ${+builtins[$executable]} )) || return 1

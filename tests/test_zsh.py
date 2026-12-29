@@ -682,6 +682,12 @@ class ZshHookFrameTests(unittest.TestCase):
         self.assertNotIn("argv", alias)
         self.assertNotIn("argv", builtin)
 
+    def test_oversized_argv_still_captures_the_command(self):
+        line = "/usr/bin/printf " + " ".join(["word"] * 64)
+        (frame,) = self._frames([line])
+        self.assertEqual(frame["command"], line)
+        self.assertNotIn("argv", frame)
+
     def test_every_captured_line_produces_one_valid_frame(self):
         lines = [
             "printf hello",
