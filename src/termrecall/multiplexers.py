@@ -10,6 +10,7 @@ import re
 import shutil
 import stat
 import subprocess
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -282,21 +283,28 @@ def _live_session_names(executable: str, socket: str) -> set[str]:
         _socket_identity(socket)
     except FileNotFoundError:
         return set()
-    try:
-        result = subprocess.run(
-            [executable, "-N", "-S", socket, "list-sessions", "-F", "#{session_name}"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            errors="replace", timeout=5,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError("tmux did not answer the session listing probe") from error
-    if result.returncode != 0:
+    for attempt in range(2):
+        try:
+            result = subprocess.run(
+                [executable, "-N", "-S", socket, "list-sessions", "-F", "#{session_name}"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                errors="replace", timeout=5,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("tmux did not answer the session listing probe") from error
+        if result.returncode == 0:
+            return {line for line in result.stdout.splitlines() if _valid_session_name(line)}
         # Stale socket with no listening server yields "no server running" / "error connecting".
         stderr = (result.stderr or "").casefold()
         if "no server running" in stderr or "connection refused" in stderr:
             return set()
-        raise RuntimeError("Could not inspect existing tmux sessions")
-    return {line for line in result.stdout.splitlines() if _valid_session_name(line)}
+        if attempt == 0 and stderr.strip() == "server exited unexpectedly":
+            # A client can connect to the old server while it is shutting down.
+            # Re-probe with -N and require an authoritative answer before creating anything.
+            time.sleep(0.05)
+            continue
+        break
+    raise RuntimeError("Could not inspect existing tmux sessions")
 
 
 def plan_tmux_recreate(socket: str, panes: Sequence[TmuxPane]) -> TmuxRecreatePlan:
