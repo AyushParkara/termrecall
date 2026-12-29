@@ -38,18 +38,9 @@ def _load_workspace_context(capture_factory, read_previous):
 
 
 def _load_toolkit():
-    try:
-        import gi
-    except ModuleNotFoundError as exc:
-        if exc.name != "gi":
-            raise
-        # Debian packages install the binding outside isolated application venvs.
-        path = "/usr/lib/python3/dist-packages"
-        sys.path.append(path)
-        try:
-            import gi
-        finally:
-            sys.path.remove(path)
+    from termrecall.desktop_gi import load_gi
+
+    gi = load_gi()
     gi.require_version("Gtk", "3.0")
     from gi.repository import GLib, Gtk
 

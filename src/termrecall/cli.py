@@ -175,6 +175,10 @@ def build_parser() -> argparse.ArgumentParser:
     tmux.add_argument("--socket", required=True, help="absolute path to the existing tmux socket")
     tmux.add_argument("--session", required=True, help="exact tmux session ID, such as '$1'")
     tmux.add_argument("--preview", action="store_true", help="show the session identity without attaching")
+    commands.add_parser("yakuake-tabs", help="list existing tabs on the local Yakuake session bus")
+    yakuake = commands.add_parser("focus-yakuake", help="review and select an existing Yakuake tab")
+    yakuake.add_argument("--session", required=True, type=int, help="exact session ID from yakuake-tabs")
+    yakuake.add_argument("--preview", action="store_true", help="show the tab identity without selecting it")
     tmux_save = commands.add_parser("tmux-save", help="save live tmux session, window, and pane directories to a private JSON file")
     tmux_save.add_argument("--socket", required=True, help="absolute path to the existing tmux socket")
     tmux_save.add_argument("--out", required=True, help="absolute path for the private mode-0600 snapshot file")
@@ -577,6 +581,37 @@ def _attach_tmux(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr
     except KeyboardInterrupt:
         return EXIT_REFUSED
     except (OSError, RuntimeError, ValueError) as exc:
+        print(f"error: {terminal_text(str(exc))}", file=stderr)
+        return EXIT_FAILURE
+
+
+def _yakuake(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
+    from termrecall.smart_restore import terminal_text
+    from termrecall.yakuake import connect_yakuake
+
+    listing = args.command == "yakuake-tabs"
+    if not listing and not args.preview and not stdin.isatty():
+        print("Selecting a Yakuake tab requires interactive approval.", file=stderr)
+        return EXIT_REFUSED
+    try:
+        with connect_yakuake() as provider:
+            tabs = provider.tabs() if listing else (provider.inspect(args.session),)
+            print(f"Yakuake owner {provider.owner} · PID {provider.pid}", file=stdout)
+            for tab in tabs:
+                title = f" · {tab.title}" if tab.title else ""
+                terminals = ", ".join(map(str, tab.terminal_ids))
+                print(f"Tab {tab.session_id}{title} · terminal IDs {terminals}", file=stdout)
+            if listing or args.preview:
+                return EXIT_OK
+            print("Select this existing Yakuake tab? [y/N] ", end="", file=stdout, flush=True)
+            if stdin.readline().strip().casefold() not in {"y", "yes"}:
+                return EXIT_REFUSED
+            provider.select(tabs[0])
+            print(f"Selected Yakuake tab {tabs[0].session_id}.", file=stdout)
+            return EXIT_OK
+    except KeyboardInterrupt:
+        return EXIT_REFUSED
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
         print(f"error: {terminal_text(str(exc))}", file=stderr)
         return EXIT_FAILURE
 
@@ -1832,6 +1867,8 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         return _open_t3_thread(args.url, stdin, stdout, stderr)
     if args.command == "attach-tmux":
         return _attach_tmux(args, stdin, stdout, stderr)
+    if args.command in {"yakuake-tabs", "focus-yakuake"}:
+        return _yakuake(args, stdin, stdout, stderr)
     if args.command == "tmux-save":
         from termrecall.lifecycle_fs import ConcurrentLifecycleChange, UnsafeLifecyclePath
         from termrecall.multiplexers import save_tmux_layout
