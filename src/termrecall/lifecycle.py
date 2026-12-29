@@ -508,7 +508,6 @@ def _build_install_manifest(
     prior: InstallManifest | None,
     before_links: list[BeforeImage],
     before_current: BeforeImage,
-    before_manifest: BeforeImage,
     uid: int,
 ) -> InstallManifest:
     generation = paths.generations / generation_id
@@ -527,7 +526,9 @@ def _build_install_manifest(
     managed_paths = {str(paths.bash_integration), str(paths.autostart), str(paths.chooser)}
     previous = tuple(obj for obj in prior.owned if obj.path in managed_paths) if prior else ()
     owned.extend(_updated_integration_ownership(paths, integration_plan, previous))
-    rollback_images = tuple(img for img in (before_current, *before_links, before_manifest) if img.kind is not ObjectKind.ABSENT or True)
+    # The transaction already holds the previous manifest for rollback. A
+    # committed manifest must not embed the whole chain of earlier manifests.
+    rollback_images = (before_current, *before_links)
     return InstallManifest(
         schema_version=2,
         installer_version="1.0",
@@ -710,7 +711,7 @@ def _execute_setup_locked(
         # 11. manifest (commit point)
         manifest = _build_install_manifest(
             paths, request, generation_id, install_id, integration_plan, prior,
-            before_links, before_current, before_manifest, uid,
+            before_links, before_current, uid,
         )
         paths.manifest.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(paths.manifest, manifest_to_bytes(manifest), 0o600, uid)
