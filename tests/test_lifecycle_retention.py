@@ -139,6 +139,16 @@ class LifecycleRetentionTests(unittest.TestCase):
         self.assertEqual(manifest.chooser, self.prior.chooser)
         self.assertEqual(manifest.layout_enabled, self.prior.layout_enabled)
 
+    def test_repeated_upgrade_does_not_nest_previous_manifests(self):
+        manifest = self.prior
+        expected_paths = {self.paths.current, *self.paths.command_links}
+        for _ in range(4):
+            previous = manifest
+            self.assertEqual(self._setup(SetupMode.UPGRADE, previous), LifecycleExit.OK)
+            manifest = self._read_manifest()
+            self.assertEqual({Path(image.path) for image in manifest.rollback_images}, expected_paths)
+            self.assert_activation(manifest)
+
     def test_upgrade_rollback_restores_prior_and_deletes_failed_generation(self):
         current = self.paths.current
         switched_targets = []
