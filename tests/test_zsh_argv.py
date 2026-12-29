@@ -33,6 +33,7 @@ from termrecall.recovery import (
 )
 from termrecall.server import TermRecallServer
 from termrecall.state import EngineState, Registration, apply_event
+from termrecall.store import SnapshotStore
 from termrecall.zsh_argv import (
     REVIEWABLE_ARGV_WORD_RE, ZshArgvError, literal_argv, reviewable_argv, verify_zsh_argv,
 )
@@ -339,6 +340,18 @@ class ReplayPlanTests(unittest.TestCase):
 
     def test_reviewed_replay_argv_returns_the_recorded_words(self):
         self.assertEqual(reviewed_replay_argv(_command(EXACT_TEXT, EXACT_ARGV)), EXACT_ARGV)
+
+    def test_durable_workspace_reloads_argv_for_review_and_completion(self):
+        record = self._record(_command(EXACT_TEXT, EXACT_ARGV))
+        with SnapshotStore(self.project / "state", root_boundary=self.project) as store:
+            store.write_recovery(record)
+            self.assertEqual(store.load_recovery(), record)
+            store.complete_or_discard(record.workspace_id, discard=True)
+            self.assertIsNone(store.load_recovery())
+
+    def test_persisted_replayable_disposition_cannot_override_policy(self):
+        argv = ("sudo", "ls")
+        self.assertIsNone(reviewed_replay_argv(_command(shlex.join(argv), argv)))
 
     def test_no_argv_means_nothing_to_replay(self):
         self.assertIsNone(reviewed_replay_argv(_command(EXACT_TEXT)))

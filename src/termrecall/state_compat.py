@@ -54,7 +54,7 @@ _CONTEXTS: dict[str, tuple[frozenset[str], dict[str, tuple[str, str]]]] = {
         },
     ),
     "identity": (frozenset({"boot_id", "pid", "start_time"}), {}),
-    "command": (frozenset({"sequence", "display", "executable", "disposition", "active"}), {}),
+    "command": (frozenset({"sequence", "display", "executable", "disposition", "active", "argv"}), {}),
     "placement": (frozenset({"window_id", "tab_index"}), {}),
     "binding": (frozenset({"session_id", "session_file"}), {}),
     "recovery": (

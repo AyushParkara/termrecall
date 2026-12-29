@@ -19,7 +19,7 @@ from termrecall.adapters.resume import NATIVE_HISTORY_TOOLS
 from termrecall.codex_capture import resolve_bound_codex
 from termrecall.pi_capture import resolve_bound_pi
 from termrecall.omp_capture import resolve_bound_omp
-from termrecall.classifier import _parse_one_simple_command
+from termrecall.classifier import _parse_one_simple_command, classify_command
 from termrecall.model import (
     CommandDisposition,
     CommandRecord,
@@ -97,8 +97,11 @@ def reviewed_replay_argv(command: CommandRecord | None) -> tuple[str, ...] | Non
     if captured_agent_tool(command):
         # Agents resume a verified saved conversation, never a recorded argv.
         return None
+    source = command.executable or command.display
+    if classify_command(source, command.sequence).record != replace(command, argv=None):
+        return None
     try:
-        argv = verify_zsh_argv(command.executable or command.display, command.argv)
+        argv = verify_zsh_argv(source, command.argv)
     except ZshArgvError:
         return None
     return reviewable_argv(argv)
