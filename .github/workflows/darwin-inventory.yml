@@ -147,3 +147,4 @@ jobs:
           asyncio.run(verify_server())
           print('Darwin boot_id, paths, peer credentials, and live server verified:', boot, creds)
           PY
+          "$check_env/bin/python" tests/darwin_install_qualification.py "$check_env/bin/termrecall"
