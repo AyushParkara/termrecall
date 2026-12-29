@@ -10,6 +10,7 @@ import shutil
 import select
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 import time
@@ -318,22 +319,22 @@ class ZshReconstructionTests(unittest.TestCase):
                         self.assertEqual(action.level, RestorationLevel.PARTIAL)
                         continue
                     self.assertEqual(action.level, RestorationLevel.RECONSTRUCTED)
-                    self.assertEqual(tokens[:3], ["/fixture/zsh", "-f", "-c"])
-                    expected = [str(project), *argv]
+                    self.assertEqual(tokens[:4], [sys.executable, "-P", "-m", "termrecall.zsh_replay"])
+                    expected = [terminal, "/fixture/zsh", str(project), *argv]
                     if terminal == "kitty":
                         # Kitty drops empty quoted arguments from session files,
-                        # so every token is prefixed and un-prefixed in Zsh.
-                        expected = ["x" + token for token in expected]
-                    self.assertEqual(tokens[5:], expected)
+                        # so the supervisor receives prefixed command arguments.
+                        expected = ["--prefixed", terminal, "/fixture/zsh", str(project), *["x" + token for token in argv]]
+                    self.assertEqual(tokens[4:], expected)
                 native = ("codex", "resume", "session-id", "", "two words")
                 (agent,) = adapter.plan((LaunchItem("tab", project, None, native, shell_kind="zsh"),))
                 self.assertEqual(agent.level, RestorationLevel.RECONSTRUCTED)
                 tokens = (shlex.split(agent.session.splitlines()[-1])[1:] if terminal == "kitty"
                           else list(agent.argv[agent.argv.index("--") + 1:]))
-                expected = [str(project), *native]
+                expected = [terminal, "/fixture/zsh", str(project), *native]
                 if terminal == "kitty":
-                    expected = ["x" + token for token in expected]
-                self.assertEqual(tokens[5:], expected)
+                    expected = ["--prefixed", terminal, "/fixture/zsh", str(project), *["x" + token for token in native]]
+                self.assertEqual(tokens[4:], expected)
 
     def test_zsh_without_recorded_argv_never_replays_a_command(self):
         project = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -364,13 +365,14 @@ def _replay_tokens(cwd: Path, argv: tuple[str, ...]) -> list[str]:
         lambda name: str(ZSH) if name == "zsh" else shutil.which(name),
         LaunchItem("tab", cwd, None, argv, shell_kind="zsh"),
         argv,
+        adapter="gnome-terminal",
     )
     if error is not None:
         raise AssertionError(error)
     return list(tokens)
 
 
-def _show_args_script(directory: Path, *, status: int = 0) -> Path:
+def _show_args_script(directory: Path, *, status: int = 0, wait: bool = False) -> Path:
     """A command that reports exactly what it received and where it ran."""
     script = directory / "show-args"
     script.write_text(
@@ -386,7 +388,8 @@ def _show_args_script(directory: Path, *, status: int = 0) -> Path:
         'printf "SHELL_ID=%s\\n" "${TERMRECALL_SHELL_ID-unset}"\n'
         'printf "SEQUENCE=%s\\n" "${TERMRECALL_COMMAND_SEQUENCE-unset}"\n'
         'printf "RESTORE_TITLE=%s\\n" "${TERMRECALL_RESTORE_TITLE-unset}"\n'
-        f"exit {status}\n"
+        + ('while [ ! -f finished ]; do sleep 0.05; done\n' if wait else '')
+        + f"exit {status}\n"
     )
     script.chmod(0o700)
     return script
@@ -401,6 +404,8 @@ def _replay_environment(fixture: Path, **extra: str) -> dict[str, str]:
         "PS1": "replay-fixture> ",
         "PROMPT_SUBST": "0",
         "HISTFILE": "/dev/null",
+        "PYTHONPATH": str(PROJECT / "src"),
+        "PYTHONDONTWRITEBYTECODE": "1",
         **extra,
     }
 
@@ -544,7 +549,7 @@ async def _verify_replay_capture(tmp_path: Path, store: SnapshotStore) -> None:
     )
     recorded = tmp_path / "recorded cwd"
     recorded.mkdir()
-    script = _show_args_script(tmp_path)
+    script = _show_args_script(tmp_path, wait=True)
     argv = (str(script), "", "two words")
     pid, terminal = pty.fork()
     output = bytearray()
@@ -553,6 +558,12 @@ async def _verify_replay_capture(tmp_path: Path, store: SnapshotStore) -> None:
     status = None
     try:
         await server.start()
+        await _read_until(terminal, b"RESTORE_TITLE=unset", output)
+        (replay,) = [s for s in server.state.snapshot.shells if s.identity.pid == pid]
+        assert replay.shell_id != "a" * 32 and replay.shell_kind == "zsh"
+        assert replay.command is not None and replay.command.active and replay.command.argv == argv, replay
+        assert replay.cwd == str(recorded) and replay.title == "Replayed tab", replay
+        (recorded / "finished").touch()
         await _read_until(terminal, b"RESUMED_PROMPT", output)
         text = bytes(output).decode(errors="replace")
         assert f"CWD={recorded}" in text, text
@@ -564,25 +575,24 @@ async def _verify_replay_capture(tmp_path: Path, store: SnapshotStore) -> None:
         assert "RESTORE_TITLE=unset" in text, text
 
         # The resumed shell registers a session of its own: live capture is back.
-        await _wait_for(lambda: any(s.identity.pid == pid for s in server.state.snapshot.shells))
-        (resumed,) = [s for s in server.state.snapshot.shells if s.identity.pid == pid]
-        assert resumed.shell_id != "a" * 32, resumed.shell_id
+        await _wait_for(lambda: any(s.identity.pid == pid and s.shell_id != replay.shell_id
+                                    for s in server.state.snapshot.shells))
+        (resumed,) = [s for s in server.state.snapshot.shells if s.identity.pid == pid and s.shell_id != replay.shell_id]
         assert resumed.shell_kind == "zsh"
-        # The replay itself was never recorded as a new observation.
-        assert all(shell.command is None for shell in server.state.snapshot.shells), \
-            [shell.command for shell in server.state.snapshot.shells]
+        ended = next(s for s in server.state.snapshot.shells if s.shell_id == replay.shell_id)
+        assert ended.command is None and ended.termination is TerminationKind.EXPLICIT_EXIT, ended
         # The restore title survived the replay and reached the resumed shell.
         await _wait_for(lambda: any(
-            s.identity.pid == pid and s.title == "Replayed tab"
+            s.shell_id == resumed.shell_id and s.title == "Replayed tab"
             for s in server.state.snapshot.shells
         ))
 
         os.write(terminal, b"sleep 0.6; printf 'resumed-capture-ok\\n'\n")
         await _wait_for(lambda: any(
-            s.identity.pid == pid and s.command is not None and s.command.sequence == 1
+            s.shell_id == resumed.shell_id and s.command is not None and s.command.sequence == 1
             for s in server.state.snapshot.shells
         ))
-        resumed = next(s for s in server.state.snapshot.shells if s.identity.pid == pid)
+        resumed = next(s for s in server.state.snapshot.shells if s.shell_id == resumed.shell_id)
         assert "resumed-capture-ok" in resumed.command.display, resumed.command.display
         # A line the scanner cannot prove records no argv, even here.
         assert resumed.command.argv is None, resumed.command.argv
@@ -614,7 +624,7 @@ async def _verify_replay_capture(tmp_path: Path, store: SnapshotStore) -> None:
 @unittest.skipUnless(ZSH and shutil.which("cc") and Path("/proc/self/stat").exists(),
                      "Zsh replay capture requires Zsh, a C compiler and Linux procfs")
 class ZshReplayCaptureTests(unittest.IsolatedAsyncioTestCase):
-    async def test_a_replay_is_not_captured_and_capture_resumes_at_the_prompt(self):
+    async def test_replay_is_captured_until_the_interactive_shell_takes_over(self):
         with tempfile.TemporaryDirectory(prefix="termrecall-zsh-replay-") as root:
             with SnapshotStore(Path(root) / "state") as store:
                 await _verify_replay_capture(Path(root), store)

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import shlex
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
@@ -20,39 +21,12 @@ Resolver = Callable[[str], str | None]
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
-# Run the approved argv as a child and open the normal interactive shell when
-# it exits. The noninteractive wrapper skips user startup scripts.
-_ZSH_REPLAY = (
-    '[[ -t 0 && -t 1 ]] || { printf \'termrecall: refusing to replay without an interactive terminal\\n\' >&2; exit 2; }; '
-    'builtin cd -- "$1" || exit; shift; '
-    # A replay must never inherit the capture plumbing of the shell that
-    # requested it: the resumed shell installs its own bridge, and the
-    # replayed command cannot write frames into someone else's session.  The
-    # restore title/profile are held back across the replayed command and
-    # handed to the resumed shell, which is the only shell allowed to report
-    # them: unsetting them outright would lose the captured tab metadata.
-    '__termrecall_saved_title=${TERMRECALL_RESTORE_TITLE-}; '
-    '__termrecall_saved_profile=${TERMRECALL_RESTORE_PROFILE-}; '
-    '__termrecall_keeps_title=${+TERMRECALL_RESTORE_TITLE}; '
-    '__termrecall_keeps_profile=${+TERMRECALL_RESTORE_PROFILE}; '
-    'unset TERMRECALL_BRIDGE_FD TERMRECALL_BRIDGE_PID TERMRECALL_SHELL_ID '
-    'TERMRECALL_COMMAND_SEQUENCE TERMRECALL_ACTIVE_COMMAND '
-    'TERMRECALL_RESTORE_TITLE TERMRECALL_RESTORE_PROFILE; '
-    'trap : INT; (exec -- "$@"); replay_status=$?; '
-    "[ \"$replay_status\" -eq 0 ] || printf 'termrecall: command exited with status %s\\n' \"$replay_status\" >&2; "
-    '[[ $__termrecall_keeps_title == 1 ]] && export TERMRECALL_RESTORE_TITLE="$__termrecall_saved_title"; '
-    '[[ $__termrecall_keeps_profile == 1 ]] && export TERMRECALL_RESTORE_PROFILE="$__termrecall_saved_profile"; '
-    'exec "$0" -i'
-)
-_ZSH_UNPREFIX = 'args=(); for arg; do args+=("${arg:1}"); done; set -- "${args[@]}"; '
-
-
 def _has_control_characters(argument: str) -> bool:
     return any(ord(character) < 0x20 or ord(character) == 0x7F for character in argument)
 
 
 def zsh_launch(
-    which: Resolver, item: LaunchItem, command: tuple[str, ...], *, prefix_empty: bool = False,
+    which: Resolver, item: LaunchItem, command: tuple[str, ...], *, adapter: str, prefix_empty: bool = False,
 ) -> tuple[tuple[str, ...], str | None]:
     shell = which("zsh")
     if shell is None:
@@ -61,12 +35,11 @@ def zsh_launch(
         return (shell, "-i"), None
     if not command[0] or any(_has_control_characters(argument) for argument in command):
         return (), "command arguments unavailable"
-    args = (str(item.cwd), *command)
-    script = _ZSH_REPLAY
+    options: tuple[str, ...] = ()
     if prefix_empty and "" in command:
-        args = tuple("x" + arg for arg in args)
-        script = _ZSH_UNPREFIX + script
-    return (shell, "-f", "-c", script, shell, *args), None
+        options = ("--prefixed",)
+        command = tuple("x" + arg for arg in command)
+    return (sys.executable, "-P", "-m", "termrecall.zsh_replay", *options, adapter, shell, str(item.cwd), *command), None
 
 
 def preflight(which: Resolver, item: LaunchItem) -> tuple[tuple[str, ...], str | None]:

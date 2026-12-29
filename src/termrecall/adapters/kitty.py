@@ -110,7 +110,7 @@ class KittyAdapter:
                 error = "directory unavailable"
             zsh_tokens = ()
             if not error and item.shell_kind == "zsh":
-                zsh_tokens, error = zsh_launch(self._which, item, command, prefix_empty=True)
+                zsh_tokens, error = zsh_launch(self._which, item, command, adapter="kitty", prefix_empty=True)
                 if not error and any(token.splitlines() != [token] for token in zsh_tokens):
                     error = "command arguments unavailable"
             if error:

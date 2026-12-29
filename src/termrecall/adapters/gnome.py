@@ -133,7 +133,7 @@ class GnomeTerminalAdapter:
             return (), "directory unavailable"
         if item.native_argv is None and item.approved_command is None:
             if item.shell_kind == "zsh":
-                return zsh_launch(self._which, item, ())
+                return zsh_launch(self._which, item, (), adapter="gnome-terminal")
             return (), None
         if item.native_argv is not None:
             command = item.native_argv
@@ -148,7 +148,7 @@ class GnomeTerminalAdapter:
         if self._which(executable) is None:
             return (), "command executable unavailable"
         if item.shell_kind == "zsh":
-            return zsh_launch(self._which, item, command)
+            return zsh_launch(self._which, item, command, adapter="gnome-terminal")
         if item.native_argv is not None and capture_enabled and (tool := _native_agent(command)):
             command = ("bash", "--noprofile", "--rcfile", str(_CAPTURE_STARTUP), "-is", "--",
                        str(item.cwd), tool, *command)

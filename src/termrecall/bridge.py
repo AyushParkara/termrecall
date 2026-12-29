@@ -175,6 +175,9 @@ class Bridge:
             event = decode_local_frame(raw)
         except (ValueError, TypeError, UnicodeError):
             return False
+        return self.process_event(event)
+
+    def process_event(self, event: LocalEvent) -> bool:
         if event.shell_id != self.shell_id:
             return False
         if event.cwd is not None:

@@ -14,11 +14,12 @@ These tests cover the three outcomes the replay path must distinguish:
 from __future__ import annotations
 
 import shlex
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from termrecall.adapters._launch import _ZSH_REPLAY, zsh_launch
+from termrecall.adapters._launch import zsh_launch
 from termrecall.adapters.base import LaunchItem
 from termrecall.model import (
     CommandDisposition, CommandRecord, MAX_ARGV_ITEMS, ProcessIdentity, RecoveryItemRecord,
@@ -401,8 +402,8 @@ class ReplayPlanTests(unittest.TestCase):
                                      installed.get, home=self.project)
         self.assertEqual(action.level, RestorationLevel.RECONSTRUCTED)
         tokens = list(action.argv[action.argv.index("--") + 1:])
-        self.assertEqual(tokens[:3], ["/fixture/zsh", "-f", "-c"])
-        self.assertEqual(tokens[5:], [str(self.project), *EXACT_ARGV])
+        self.assertEqual(tokens[:4], [sys.executable, "-P", "-m", "termrecall.zsh_replay"])
+        self.assertEqual(tokens[4:], ["gnome-terminal", "/fixture/zsh", str(self.project), *EXACT_ARGV])
 
     def test_an_unapproved_item_opens_only_its_directory(self):
         from termrecall.adapters.registry import create_adapter
@@ -429,77 +430,36 @@ class ReplayPlanTests(unittest.TestCase):
 
 
 class ReplayWrapperTests(unittest.TestCase):
-    """The wrapper must not capture the replay and must resume a live prompt."""
-
-    def test_the_wrapper_refuses_without_an_interactive_terminal(self):
-        self.assertIn("[[ -t 0 && -t 1 ]]", _ZSH_REPLAY)
-        self.assertIn("refusing to replay without an interactive terminal", _ZSH_REPLAY)
-        self.assertIn("exit 2", _ZSH_REPLAY)
-
-    def test_the_wrapper_runs_without_user_startup_files(self):
-        tokens, error = zsh_launch(lambda name: "/fixture/zsh" if name == "zsh" else None,
-                                   LaunchItem(SHELL_ID, Path("/project"), None, EXACT_ARGV,
-                                              shell_kind="zsh"), EXACT_ARGV)
-        self.assertIsNone(error)
-        self.assertEqual(tokens[:3], ("/fixture/zsh", "-f", "-c"))
-
-    def test_the_replayed_command_inherits_no_capture_plumbing(self):
-        for name in ("TERMRECALL_BRIDGE_FD", "TERMRECALL_BRIDGE_PID", "TERMRECALL_SHELL_ID",
-                     "TERMRECALL_COMMAND_SEQUENCE", "TERMRECALL_ACTIVE_COMMAND"):
-            self.assertIn(name, _ZSH_REPLAY)
-
-    def test_the_resumed_shell_gets_its_restore_metadata_back(self):
-        # Unsetting the restore title/profile outright would lose the captured
-        # tab metadata, so the wrapper holds them back and re-exports them.
-        self.assertIn("__termrecall_saved_title=${TERMRECALL_RESTORE_TITLE-}", _ZSH_REPLAY)
-        self.assertIn("__termrecall_saved_profile=${TERMRECALL_RESTORE_PROFILE-}", _ZSH_REPLAY)
-        self.assertIn('export TERMRECALL_RESTORE_TITLE="$__termrecall_saved_title"', _ZSH_REPLAY)
-        self.assertIn('export TERMRECALL_RESTORE_PROFILE="$__termrecall_saved_profile"', _ZSH_REPLAY)
-        self.assertLess(_ZSH_REPLAY.index("__termrecall_saved_title"),
-                        _ZSH_REPLAY.index("unset TERMRECALL_BRIDGE_FD"))
-        self.assertLess(_ZSH_REPLAY.index("unset TERMRECALL_BRIDGE_FD"),
-                        _ZSH_REPLAY.index('export TERMRECALL_RESTORE_TITLE'))
-        self.assertLess(_ZSH_REPLAY.index('export TERMRECALL_RESTORE_PROFILE'),
-                        _ZSH_REPLAY.index('exec "$0" -i'))
-
-    def test_a_failing_replay_reports_its_status_and_still_opens_a_prompt(self):
-        self.assertIn("termrecall: command exited with status %s", _ZSH_REPLAY)
-        self.assertLess(_ZSH_REPLAY.index("command exited with status"),
-                        _ZSH_REPLAY.index('exec "$0" -i'))
-
-    def test_a_replay_resumes_an_interactive_shell(self):
-        self.assertTrue(_ZSH_REPLAY.endswith('exec "$0" -i'))
+    """Check construction of the supervisor argv for each launch form."""
 
     def test_arguments_that_cannot_be_launched_are_refused(self):
         item = LaunchItem(SHELL_ID, Path("/project"), None, EXACT_ARGV, shell_kind="zsh")
         for command in (("", "hello"), ("printf", "hel\x01lo"), ("printf", "a\nb")):
             with self.subTest(command=command):
-                tokens, error = zsh_launch(lambda name: "/fixture/zsh", item, command)
+                tokens, error = zsh_launch(lambda name: "/fixture/zsh", item, command, adapter="gnome-terminal")
                 self.assertEqual(tokens, ())
                 self.assertEqual(error, "command arguments unavailable")
 
     def test_a_missing_zsh_is_reported(self):
         tokens, error = zsh_launch(lambda name: None,
                                    LaunchItem(SHELL_ID, Path("/project"), None, EXACT_ARGV,
-                                              shell_kind="zsh"), EXACT_ARGV)
+                                              shell_kind="zsh"), EXACT_ARGV, adapter="gnome-terminal")
         self.assertEqual(tokens, ())
         self.assertEqual(error, "recorded Zsh shell unavailable")
 
     def test_a_directory_only_restore_still_opens_the_shell(self):
         tokens, error = zsh_launch(lambda name: "/fixture/zsh",
                                    LaunchItem(SHELL_ID, Path("/project"), None, None,
-                                              shell_kind="zsh"), ())
+                                              shell_kind="zsh"), (), adapter="gnome-terminal")
         self.assertIsNone(error)
         self.assertEqual(tokens, ("/fixture/zsh", "-i"))
 
     def test_the_empty_argument_prefix_round_trips(self):
         tokens, error = zsh_launch(lambda name: "/fixture/zsh",
                                    LaunchItem(SHELL_ID, Path("/project"), None, EXACT_ARGV,
-                                              shell_kind="zsh"), EXACT_ARGV, prefix_empty=True)
+                                              shell_kind="zsh"), EXACT_ARGV, adapter="kitty", prefix_empty=True)
         self.assertIsNone(error)
-        self.assertIn("args+=(\"${arg:1}\")", tokens[3])
-        self.assertEqual(tokens[4], "/fixture/zsh")
-        self.assertEqual(tokens[5:], ("x/project", "xprintf", "xhello", "x", "xtwo words"))
+        self.assertEqual(tokens[4:], ("--prefixed", "kitty", "/fixture/zsh", "/project", "xprintf", "xhello", "x", "xtwo words"))
 
 
 if __name__ == "__main__":
