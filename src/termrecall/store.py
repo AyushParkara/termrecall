@@ -385,6 +385,12 @@ class SnapshotStore:
             if set(record.completed_item_ids) != item_ids:
                 raise ValueError("all recovery items must be terminally successful")
 
+        # Listing can decode a newer record for display. Completion and
+        # discard remove it, so verify compatibility before writing any markers.
+        self._assert_writable_destination(
+            "recovery.json", maximum=MAX_RECOVERY_BYTES, kind="recovery", context="recovery",
+        )
+
         disposition = "discarded" if discard else "completed"
         tombstone_name = "recovery-discard.json" if discard else "recovery-completion.json"
         tombstone: dict[str, object] = {
