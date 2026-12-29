@@ -7,13 +7,20 @@ if [[ -o interactive ]] && [[ ${ZSH_SUBSHELL:-0} == 0 ]] && [[ -z ${__termrecall
     typeset -g __termrecall_zsh_inactive=1
 
     __termrecall_zsh_supported_terminal() {
-        [[ -n ${GNOME_TERMINAL_SCREEN-} || -n ${KITTY_WINDOW_ID-} ||
-           -n ${GHOSTTY_RESOURCES_DIR-} || -n ${XFCE4_TERMINAL-} ||
-           -n ${KONSOLE_DBUS_SERVICE-} ]] || return 1
         [[ -z ${SSH_CONNECTION-} && -z ${SSH_CLIENT-} && -z ${SSH_TTY-} ]] || return 1
+        [[ -z ${TMUX-} && -z ${ZELLIJ-} && -z ${ZELLIJ_SESSION_NAME-} && -z ${STY-} ]] || return 1
         local parent_name=
         [[ -r /proc/$PPID/comm ]] && IFS= read -r parent_name < /proc/$PPID/comm
         [[ $parent_name != zsh ]] || return 1
+        local -a adapters=()
+        [[ -n ${GNOME_TERMINAL_SCREEN-} ]] && adapters+=(gnome-terminal)
+        [[ -n ${KITTY_WINDOW_ID-} ]] && adapters+=(kitty)
+        [[ -n ${GHOSTTY_RESOURCES_DIR-} ]] && adapters+=(ghostty)
+        [[ -n ${XFCE4_TERMINAL-} ]] && adapters+=(xfce4-terminal)
+        [[ -n ${KONSOLE_DBUS_SERVICE-} ]] && adapters+=(konsole)
+        (( ${#adapters} == 1 )) || return 1
+        [[ -z ${TERMRECALL_ADAPTER-} || $TERMRECALL_ADAPTER == "$adapters[1]" ]] || return 1
+        typeset -g __termrecall_zsh_adapter=$adapters[1]
     }
 
     if [[ -z ${__termrecall_zsh_installed-} ]] && __termrecall_zsh_supported_terminal; then
@@ -205,8 +212,7 @@ if [[ -o interactive ]] && [[ ${ZSH_SUBSHELL:-0} == 0 ]] && [[ -z ${__termrecall
                 trap '' HUP
                 exec "$bridge_program" --socket "$socket" --shell-id "$shell_id" \
                     --boot-id "$boot_id" --pid "$$" --start-time "$stat_start" \
-                    --shell-kind zsh \
-                    ${TERMRECALL_ADAPTER:+--adapter "$TERMRECALL_ADAPTER"}
+                    --shell-kind zsh --adapter "$__termrecall_zsh_adapter"
             } 2>/dev/null
             typeset -g TERMRECALL_BRIDGE_PID=$!
             if [[ -z ${TERMRECALL_BRIDGE_PID-} ]]; then
