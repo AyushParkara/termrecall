@@ -101,6 +101,10 @@ class UnsafeRuntimePath(RuntimeError):
     """The runtime directory, singleton lock, or socket path is unsafe."""
 
 
+class ExistingServiceSocket(UnsafeRuntimePath):
+    """An existing socket must be verified before removal."""
+
+
 @dataclass(frozen=True, slots=True)
 class PeerCredentials:
     pid: int
@@ -224,10 +228,12 @@ class TermRecallServer:
                 raise UnsafeRuntimePath("another service instance holds service.lock") from exc
 
             try:
-                os.stat(_SOCKET_NAME, dir_fd=runtime_fd, follow_symlinks=False)
+                existing = os.stat(_SOCKET_NAME, dir_fd=runtime_fd, follow_symlinks=False)
             except FileNotFoundError:
                 pass
             else:
+                if stat.S_ISSOCK(existing.st_mode):
+                    raise ExistingServiceSocket(_STALE_MESSAGE)
                 raise UnsafeRuntimePath(_STALE_MESSAGE)
 
             o_path = getattr(os, "O_PATH", None)

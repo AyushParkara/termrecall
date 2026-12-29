@@ -868,7 +868,7 @@ class Picker:
                 if item.level.value != "unavailable" and not item.directory_warning and (
                     options.get(item.item_id)
                     or (item.bound_session_id and not item.retry_resume_key)
-                    or (item.replay_eligible and item.replay_display and not item.agent_tool)
+                    or (item.replay_label and not item.agent_tool)
                 )
             ]
             choices = self.choose_actions(actionable, options) if actionable else {}
@@ -906,8 +906,8 @@ class Picker:
                 if item.bound_session_id and not item.retry_resume_key:
                     choices.append_text(f"Resume {item.agent_tool} {item.bound_session_id}")
                     values.append(True)
-                elif item.replay_eligible and item.replay_display and not item.agent_tool:
-                    choices.append_text(f"Restart {item.replay_display.value}")
+                elif item.replay_label and not item.agent_tool:
+                    choices.append_text(f"Restart {item.replay_label}")
                     values.append(True)
             choices.set_active(1 if item.retry_resume_key and len(values) == 2 else 0)
             row.pack_start(choices, False, False, 0)

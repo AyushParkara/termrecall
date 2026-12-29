@@ -629,7 +629,7 @@ class ZshHookFrameTests(unittest.TestCase):
     through the service.
     """
 
-    def _frames(self, lines: list[str]) -> list[dict]:
+    def _frames(self, lines: list[str], *, executed: str | None = None) -> list[dict]:
         import json
 
         fixture = Path(self.enterContext(
@@ -641,7 +641,7 @@ class ZshHookFrameTests(unittest.TestCase):
             module_path
             + f"source {shlex.quote(str(ZSH_HOOK))}\n"
             + "__termrecall_queue() { print -r -- \"FRAME:$1\"; }\n"
-            + "for line in \"$@\"; do __termrecall_preexec \"$line\"; done\n"
+            + 'for line in "$@"; do __termrecall_preexec "$line" "" "${EXECUTED:-$line}"; done\n'
         )
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -652,6 +652,7 @@ class ZshHookFrameTests(unittest.TestCase):
             "TERMRECALL_BRIDGE_PID": "placeholder",
             "TERMRECALL_SHELL_ID": "a" * 32,
             "TERMRECALL_COMMAND_SEQUENCE": "0",
+            "EXECUTED": executed or "",
         }
         result = subprocess.run(
             [str(ZSH), "-f", "-i", "-c", script, "zsh", *lines],
@@ -669,11 +670,17 @@ class ZshHookFrameTests(unittest.TestCase):
         return frames
 
     def test_a_literal_line_is_captured_with_its_exact_words(self):
-        (frame,) = self._frames(["printf hello '' 'two words'"])
+        (frame,) = self._frames(["/usr/bin/printf hello '' 'two words'"])
         self.assertEqual(frame["type"], "command_started")
         self.assertEqual(frame["command_sequence"], 1)
-        self.assertEqual(frame["command"], "printf hello '' 'two words'")
-        self.assertEqual(frame["argv"], ["printf", "hello", "", "two words"])
+        self.assertEqual(frame["command"], "/usr/bin/printf hello '' 'two words'")
+        self.assertEqual(frame["argv"], ["/usr/bin/printf", "hello", "", "two words"])
+
+    def test_alias_expansion_and_builtin_are_captured_without_argv(self):
+        (alias,) = self._frames(["sleep 5"], executed="sleep 10")
+        (builtin,) = self._frames(["printf hello"])
+        self.assertNotIn("argv", alias)
+        self.assertNotIn("argv", builtin)
 
     def test_every_captured_line_produces_one_valid_frame(self):
         lines = [
@@ -694,8 +701,8 @@ class ZshHookFrameTests(unittest.TestCase):
     def test_an_expanding_line_reports_the_words_the_shell_derived(self):
         # The shell reports the line as typed; the service refuses it because
         # it cannot prove those words from the text.
-        (frame,) = self._frames(["printf $HOME"])
-        self.assertEqual(frame["argv"], ["printf", "$HOME"])
+        (frame,) = self._frames(["/usr/bin/printf $HOME"])
+        self.assertEqual(frame["argv"], ["/usr/bin/printf", "$HOME"])
         from termrecall.zsh_argv import ZshArgvError, verify_zsh_argv
 
         with self.assertRaises(ZshArgvError):

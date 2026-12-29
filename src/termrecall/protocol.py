@@ -393,6 +393,15 @@ class RecoveryItemView:
     # raw command payloads.
     replay_argv: tuple[str, ...] = ()
 
+    @property
+    def replay_label(self) -> str:
+        if not self.replay_eligible:
+            return ""
+        if self.replay_argv:
+            return " ".join(f'"{word}"' if not word or " " in word else word
+                            for word in self.replay_argv)
+        return self.replay_display.value if self.replay_display is not None else ""
+
 
 @dataclass(frozen=True, slots=True)
 class OutcomeView:

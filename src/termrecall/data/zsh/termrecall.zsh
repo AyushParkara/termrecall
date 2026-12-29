@@ -55,16 +55,18 @@ if [[ -o interactive ]] && [[ ${ZSH_SUBSHELL:-0} == 0 ]] && [[ -z ${__termrecall
             # The frame is built without its closing brace: both branches below
             # append exactly one, so a frame is never sent with two.
             local __termrecall_frame="{\"schema_version\":1,\"type\":\"command_started\",\"shell_id\":\"$TERMRECALL_SHELL_ID\",\"command_sequence\":$__termrecall_active_sequence,\"command\":$TERMRECALL_JSON_RESULT"
-            # Record the words Zsh itself derived for this line.  The service
-            # only accepts an argv that an independent literal tokenization
-            # of the same text reproduces, so a line that expands in any way
-            # is captured without an argv and can never be replayed.
+            # The third preexec argument includes aliases. Replay requires
+            # the same literal external command on both sides of expansion.
             if __termrecall_zsh_argv "$__termrecall_zsh_command"; then
-                local __termrecall_argv_frame="$__termrecall_frame,\"argv\":$TERMRECALL_JSON_ARRAY}"
-                if (( ${#__termrecall_argv_frame} < 4096 )); then
-                    __termrecall_queue "$__termrecall_argv_frame"
-                    export TERMRECALL_ACTIVE_COMMAND=$__termrecall_active_sequence
-                    return 0
+                local __termrecall_typed_argv=$TERMRECALL_JSON_ARRAY
+                if __termrecall_zsh_argv "${3-}" &&
+                        [[ $TERMRECALL_JSON_ARRAY == "$__termrecall_typed_argv" ]]; then
+                    local __termrecall_argv_frame="$__termrecall_frame,\"argv\":$TERMRECALL_JSON_ARRAY}"
+                    if (( ${#__termrecall_argv_frame} < 4096 )); then
+                        __termrecall_queue "$__termrecall_argv_frame"
+                        export TERMRECALL_ACTIVE_COMMAND=$__termrecall_active_sequence
+                        return 0
+                    fi
                 fi
             fi
             __termrecall_queue "$__termrecall_frame}"
@@ -131,6 +133,10 @@ if [[ -o interactive ]] && [[ ${ZSH_SUBSHELL:-0} == 0 ]] && [[ -z ${__termrecall
             (( ${#words} )) || return 1
             argv=("${(@Q)words}") || return 1
             (( ${#argv} )) || return 1
+            local executable=${argv[1]}
+            builtin zmodload -i zsh/parameter || return 1
+            (( ! ${+functions[$executable]} && ! ${+builtins[$executable]} )) || return 1
+            builtin whence -p -- "$executable" >/dev/null || return 1
             __termrecall_json_array "${argv[@]}" || return 1
             return 0
         }

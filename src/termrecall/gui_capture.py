@@ -170,8 +170,8 @@ class CaptureController:
             elif choice is True and item.agent_tool and item.bound_session_id and not item.retry_resume_key:
                 action = f"Resume {item.agent_tool} {item.bound_session_id}"
                 approvals.append(item_id)
-            elif choice is True and item.replay_eligible and not item.agent_tool and item.replay_display is not None:
-                action = f"Restart command {item.replay_display.value}"
+            elif choice is True and item.replay_label and not item.agent_tool:
+                action = f"Restart command {item.replay_label}"
                 approvals.append(item_id)
             elif choice is not False:
                 raise ValueError("The selected action is unavailable. Review the item again.")

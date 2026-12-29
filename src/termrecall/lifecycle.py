@@ -98,6 +98,7 @@ __all__ = [
 
 MARKER_NAME = ".termrecall-generation.json"
 _MAX_READ = 1_048_576
+_GENERATION_INSTALL_TIMEOUT = 300
 
 
 NO_INSTALLED_MANIFEST = (
@@ -398,7 +399,7 @@ def _marker_bytes(generation: Path, install_id: str, generation_id: str) -> byte
 def _create_generation_venv(generation: Path) -> None:
     subprocess.run(
         [sys.executable, "-I", "-m", "venv", str(generation / "venv")],
-        check=True, capture_output=True, timeout=60,
+        check=True, capture_output=True, timeout=_GENERATION_INSTALL_TIMEOUT,
     )
 
 
@@ -412,7 +413,7 @@ def _install_generation_wheel(generation: Path, wheel: Path | None, uid: int) ->
     subprocess.run(
         [str(venv_bin / "python"), "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
          "install", "--no-index", "--no-deps", str(wheel)],
-        check=True, capture_output=True, timeout=60,
+        check=True, capture_output=True, timeout=_GENERATION_INSTALL_TIMEOUT,
     )
     for name in ("termrecall", "termrecall-bridge", "termrecall-nonblock"):
         exe = venv_bin / name

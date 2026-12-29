@@ -708,14 +708,6 @@ def _resume_display_for_item(item: RecoveryItemView) -> tuple[str, str, int, str
     return command_text, "", 0, tool
 
 
-def _argv_preview(words: Sequence[str]) -> str:
-    """Render recorded argv words for a one-line review prompt."""
-    rendered = []
-    for word in words:
-        rendered.append(f'"{word}"' if (" " in word or not word) else word)
-    return " ".join(rendered)
-
-
 def _show_item(item: RecoveryItemView, stdout: TextIO) -> None:
     print(f"  {item.item_id} (shell {item.shell_id})", file=stdout)
     print(f"    restoration level: {item.level.value.upper()}", file=stdout)
@@ -738,7 +730,7 @@ def _show_item(item: RecoveryItemView, stdout: TextIO) -> None:
             print(f"    captured conversation: {item.bound_session_id}", file=stdout)
         else:
             print("    choose a saved conversation or open the directory only", file=stdout)
-    elif item.replay_display is not None or item.replay_argv:
+    elif item.replay_label or (item.replay_display is not None and item.resume_command):
         # The server pre-resolves resume_command/summary/session_count (single
         # source of truth).  An empty resume_command means this is a plain
         # replayable command, not a resume-capable tool.
@@ -757,10 +749,7 @@ def _show_item(item: RecoveryItemView, stdout: TextIO) -> None:
             print("    note: no matching session found; will start fresh", file=stdout)
         else:
             # Plain replayable command (no resume semantics).
-            if item.replay_argv:
-                print(f"    recorded arguments: {_argv_preview(item.replay_argv)}", file=stdout)
-            if item.replay_display is not None:
-                print(f"    active command: {_safe_value(item.replay_display)}", file=stdout)
+            print(f"    active command: {item.replay_label}", file=stdout)
             print("    warning: this command would be restarted, not resumed", file=stdout)
     elif item.level.value == "partial":
         print("    warning: only the terminal and directory can be restored", file=stdout)
@@ -1001,23 +990,13 @@ def _capture_approvals(
                 if token:
                     choices.append((item.item_id, token))
                 action = f"Resume {item.agent_tool} {session_id}"
-        elif item.replay_eligible:
-            if item.replay_argv:
-                command = clean_preview(_argv_preview(item.replay_argv))
-            elif item.replay_display is not None:
-                command = clean_preview(_safe_value(item.replay_display))
-            else:
-                command = ""
-            if not command:
-                # Nothing reviewable to approve: keep the directory-only choice.
-                action = "Open directory only"
-            else:
-                restart = _capture_action_choice(f"Restart command {command} for {item.item_id}?", stdin, stdout)
-                if restart is None:
-                    return None
-                if restart:
-                    approvals.append(item.item_id)
-                    action = f"Restart command {command}"
+        elif command := item.replay_label:
+            restart = _capture_action_choice(f"Restart command {command} for {item.item_id}?", stdin, stdout)
+            if restart is None:
+                return None
+            if restart:
+                approvals.append(item.item_id)
+                action = f"Restart command {command}"
         preview.append((action, item.directory))
     return tuple(approvals), tuple(choices), preview
 
@@ -1424,6 +1403,9 @@ async def run_login_coordinator(
     chooser: Callable[[RestoreListResponse], Awaitable[None]],
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> int:
+    from termrecall.doctor import cleanup_stale_socket
+    from termrecall.server import ExistingServiceSocket
+
     if not _supported_cinnamon():
         return EXIT_OK
     held = _acquire_login_lock(paths)
@@ -1436,7 +1418,12 @@ async def run_login_coordinator(
     result = EXIT_OK
     try:
         server = server_factory()
-        await server.start()  # type: ignore[attr-defined]
+        try:
+            await server.start()  # type: ignore[attr-defined]
+        except ExistingServiceSocket:
+            # A graphical session can stop while the user runtime directory persists.
+            await asyncio.to_thread(cleanup_stale_socket, paths)
+            await server.start()  # type: ignore[attr-defined]
         service_task = asyncio.create_task(server.serve(stop))  # type: ignore[attr-defined]
         client = client_factory()
         response: object | None = None
