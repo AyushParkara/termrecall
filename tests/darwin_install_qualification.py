@@ -69,7 +69,7 @@ def _qualify_shells(executable: str, home: Path, env: dict[str, str]) -> None:
         (("/bin/zsh", "-i", "-x", "-c"), zsh_rc, "baseline-zsh"),
     ):
         output = _shell((*argv, "test -t 0 && printf '%s\\n' shell-pty-ready"), home, env)
-        hook_name = "termrecall.bash" if rc == bash_rc else "termrecall.zsh"
+        hook_name = "bash-integration.bash" if rc == bash_rc else "zsh-integration.zsh"
         assert marker in output and "shell-pty-ready" in output and hook_name in output, argv[0]
     _run(executable, "setup", "--bash-hook", "disable", "--zsh", "disable", env=env)
     assert {rc: rc.read_bytes() for rc in baseline} == baseline
