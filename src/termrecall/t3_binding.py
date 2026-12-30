@@ -9,8 +9,9 @@ evidence read from the observed process itself or from T3 Code's own state:
 1. the observation belongs to the current boot;
 2. the observed process still exists with the same PID *and* start time;
 3. that process's own environment carries exactly one ``T3CODE_THREAD_ID``;
-4. no ancestor process carries that same thread id, so this process is the
-   instance T3 launched and not a descendant that inherited the variable;
+4. no readable ancestor process carries that same thread id and the kernel
+   confirms that an ancestor holds T3's exclusive server ownership lock for
+   the selected state directory;
 5. that thread id, with T3's recorded environment id, forms an exact
    :class:`~termrecall.t3_reference.T3ThreadReference`;
 6. T3's own state records the thread and does not mark it ended;
@@ -18,10 +19,8 @@ evidence read from the observed process itself or from T3 Code's own state:
    be proven dead already holds this thread.
 
 Process name, working directory, ancestry *labels* and recency are discovery
-hints only. They never authorize a binding, never merge instances, and never
-pick a thread. Ancestry is used solely to exclude an inherited thread id; it
-never attributes a thread to a process. Every other outcome refuses with a
-recorded reason.
+hints only. Binding requires the provider thread id, provider state and the
+kernel's evidence connecting that state directory to the live process tree.
 
 Binding is data only: nothing here opens a browser or launches anything.
 
@@ -64,6 +63,7 @@ _MAX_ENVIRON_BYTES = 4 * 1024 * 1024
 _MAX_ENVIRONMENT_ID_BYTES = 256
 _MAX_DETAIL_CHARS = 200
 _MAX_ANCESTORS = 48
+_MAX_LOCK_TABLE_BYTES = 2_097_152
 _THREAD_ID_VARIABLE = b"T3CODE_THREAD_ID="
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -85,6 +85,7 @@ class RefusalReason(StrEnum):
     ENVIRONMENT_ID_UNAVAILABLE = "environment-id-unavailable"
     THREAD_NOT_IN_PROVIDER_STATE = "thread-not-in-provider-state"
     THREAD_ENDED = "thread-ended"
+    PROVIDER_ORIGIN_UNVERIFIED = "provider-origin-unverified"
     INSTANCE_ALREADY_BOUND = "instance-already-bound"
     THREAD_BOUND_TO_LIVE_INSTANCE = "thread-bound-to-live-instance"
     INCUMBENT_EVIDENCE_UNREADABLE = "incumbent-evidence-unreadable"
@@ -93,13 +94,6 @@ class RefusalReason(StrEnum):
     BINDING_STATE_UNWRITABLE = "binding-state-unwritable"
     BINDING_LIMIT_REACHED = "binding-limit-reached"
     MALFORMED_OBSERVATION = "malformed-observation"
-
-
-# Refusals that contradict a stored binding: provider state, not a read failure.
-_NEGATIVE_THREAD_REASONS = frozenset({
-    RefusalReason.THREAD_ENDED,
-    RefusalReason.THREAD_NOT_IN_PROVIDER_STATE,
-})
 
 
 class ThreadState(StrEnum):
@@ -220,6 +214,7 @@ class ProcessEvidence:
     start_time: int
     thread_id: str | None
     inherited_from: int | None = None
+    ancestors: tuple[tuple[int, int], ...] = ()
 
 
 class EvidenceUnavailable(Exception):
@@ -260,6 +255,9 @@ class T3StateReader:
 
     def thread_state(self, thread_id: str) -> ThreadState:
         raise NotImplementedError
+
+    def verify_origin(self, instance: InstanceKey, evidence: ProcessEvidence) -> None:
+        """Require provider-specific correspondence to this process instance."""
 
 
 # ---------------------------------------------------------------------------
@@ -351,39 +349,33 @@ def _thread_id_from_environ(raw: bytes, pid: int) -> str | None:
     return values.pop()
 
 
-def _inheriting_ancestor(pid: int, start_time: int, thread_id: str, proc_root: Path) -> int | None:
-    """Nearest ancestor that already carries ``thread_id``, if one exists.
-
-    T3 injects the variable into the process it launches, so every descendant
-    inherits it. A process that has an ancestor with the same id is therefore
-    not the launched instance. An ancestor whose environment cannot be read is
-    not treated as a carrier: ancestry may only exclude a link, never create
-    one.
-    """
+def _thread_ancestry(
+    pid: int, start_time: int, thread_id: str, proc_root: Path,
+) -> tuple[int | None, tuple[tuple[int, int], ...]]:
+    """Return the nearest carrier and the readable, identity-checked ancestry."""
     seen = {pid}
+    ancestors: list[tuple[int, int]] = []
     current, current_start = pid, start_time
     for _ in range(_MAX_ANCESTORS):
         try:
-            parent = _read_process_stat(current, proc_root).parent
-        except (OSError, ProcessInspectionError):
-            return None
-        if parent <= 1 or parent in seen:
-            return None
-        try:
-            parent_start = _read_process_stat(parent, proc_root).start
-        except (OSError, ProcessInspectionError):
-            return None
-        if parent_start > current_start:
-            return None  # PID reuse broke the chain; the ancestry is not provable.
-        seen.add(parent)
-        try:
+            stat = _read_process_stat(current, proc_root)
+            parent = stat.parent
+            if stat.start != current_start or parent <= 0 or parent in seen:
+                break
+            parent_start = read_process_start_time(parent, proc_root)
+            if parent_start > current_start:
+                break
             raw = _read_environ(parent, proc_root)
-        except EvidenceUnavailable:
-            raw = b""
+            if read_process_start_time(parent, proc_root) != parent_start:
+                break
+        except (OSError, ProcessInspectionError, EvidenceUnavailable):
+            break
         if thread_id in _thread_ids(raw):
-            return parent
+            return parent, tuple(ancestors)
+        ancestors.append((parent, parent_start))
+        seen.add(parent)
         current, current_start = parent, parent_start
-    return None
+    return None, tuple(ancestors)
 
 
 def linux_process_evidence(pid: int, proc_root: Path = Path("/proc")) -> ProcessEvidence:
@@ -405,10 +397,10 @@ def linux_process_evidence(pid: int, proc_root: Path = Path("/proc")) -> Process
             RefusalReason.PROCESS_EVIDENCE_UNREADABLE, f"cannot inspect process {pid}: {exc.strerror}"
         ) from exc
     thread_id = _thread_id_from_environ(_read_environ(pid, proc_root), pid)
-    inherited_from = None
-    if thread_id is not None:
-        inherited_from = _inheriting_ancestor(pid, start_time, thread_id, proc_root)
-    return ProcessEvidence(start_time, thread_id, inherited_from)
+    if thread_id is None:
+        return ProcessEvidence(start_time, None)
+    inherited_from, ancestors = _thread_ancestry(pid, start_time, thread_id, proc_root)
+    return ProcessEvidence(start_time, thread_id, inherited_from, ancestors)
 
 
 def default_evidence_reader() -> EvidenceReader:
@@ -435,6 +427,43 @@ class SqliteT3State(T3StateReader):
 
     state_dir: Path
     timeout: float = 5.0
+    proc_root: Path = Path("/proc")
+
+    def verify_origin(self, instance: InstanceKey, evidence: ProcessEvidence) -> None:
+        try:
+            owner = self._owner_pid()
+            ancestor_start = dict(evidence.ancestors).get(owner)
+            if (ancestor_start is not None and read_process_start_time(owner, self.proc_root) == ancestor_start
+                    and read_process_start_time(instance.pid, self.proc_root) == instance.start_time):
+                return
+        except (OSError, ProcessInspectionError):
+            pass
+        raise StateUnavailable(
+            RefusalReason.PROVIDER_ORIGIN_UNVERIFIED,
+            "no verified ancestor holds the T3 server lock for the selected provider state",
+        )
+
+    def _owner_pid(self) -> int:
+        lock = (self.state_dir / "server-owner.sqlite").stat(follow_symlinks=False)
+        if not stat.S_ISREG(lock.st_mode) or lock.st_uid != os.getuid():
+            return 0
+        identity = (os.major(lock.st_dev), os.minor(lock.st_dev), lock.st_ino)
+        with (self.proc_root / "locks").open("rb") as body:
+            locks = body.read(_MAX_LOCK_TABLE_BYTES + 1)
+        if len(locks) > _MAX_LOCK_TABLE_BYTES:
+            return 0
+        owners: set[int] = set()
+        for line in locks.splitlines():
+            fields = line.split()
+            if len(fields) < 8 or fields[1:4] != [b"POSIX", b"ADVISORY", b"WRITE"]:
+                continue
+            try:
+                major, minor, inode = fields[5].split(b":")
+                if (int(major, 16), int(minor, 16), int(inode)) == identity:
+                    owners.add(int(fields[4]))
+            except ValueError:
+                continue
+        return owners.pop() if len(owners) == 1 else 0
 
     def environment_id(self) -> str:
         path = self.state_dir / "environment-id"
@@ -505,7 +534,7 @@ class SqliteT3State(T3StateReader):
 
 
 def default_state_dir() -> Path:
-    return Path.home() / ".t3" / "userdata"
+    return Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3") / "userdata"
 
 
 def default_state_reader() -> T3StateReader:
@@ -643,6 +672,10 @@ def evaluate_instance(
         )
     if state is ThreadState.ENDED:
         return refuse(RefusalReason.THREAD_ENDED, "T3 state marks this thread as ended")
+    try:
+        state_reader.verify_origin(instance, evidence)
+    except StateUnavailable as exc:
+        return refuse(exc.reason, exc.detail)
 
     held = [binding for binding in existing if binding.instance == instance]
     if held:
@@ -921,9 +954,6 @@ def _apply_decision(
             binding for binding in bindings
             if binding.instance != decision.instance and binding.reference != decision.reference
         ] + [decision]
-    if decision.reason in _NEGATIVE_THREAD_REASONS:
-        # Provider state now contradicts this instance's stored binding.
-        return [binding for binding in bindings if binding.instance != decision.instance]
     return list(bindings)
 
 
@@ -934,9 +964,18 @@ def _prune(
 
     An unreadable state directory is inconclusive, so nothing is dropped.
     """
+    if not bindings:
+        return [], ()
+    try:
+        environment_id = state_reader.environment_id()
+    except Exception:
+        return list(bindings), ()
     kept: list[T3Binding] = []
     pruned: list[T3Binding] = []
     for binding in bindings:
+        if binding.reference.environment_id != environment_id:
+            kept.append(binding)
+            continue
         try:
             state = state_reader.thread_state(binding.reference.thread_id)
         except StateUnavailable:

@@ -205,6 +205,12 @@ The timer samples visible coding-agent process names and controlling TTY session
 
 Run `termrecall agents --watch 30` in the foreground or under your session supervisor on Linux. It collects once at startup and waits the specified number of seconds between completed scans. Intervals range from 5 to 3,600 seconds. It uses the same state files as the timer. Press Ctrl-C or send SIGTERM to stop after the current scan. For external schedulers that run one command per tick, use `termrecall agents --collect`.
 
+Add `--bind-t3` to `agents --collect` or `agents --watch SECONDS` to opt in to recording T3 bindings after each saved observation. The Linux binder requires a process-scoped thread ID and checks that an ancestor holds the provider's `server-owner.sqlite` lock. It reads the matching T3 state under `${T3CODE_HOME:-$HOME/.t3}/userdata`. Use `termrecall t3-bindings` to inspect the results and `open-t3-thread` to review a specific link separately.
+
+### Select an existing Yakuake tab
+
+Run `termrecall yakuake-tabs` to list the exact IDs on your local session bus. Run `termrecall focus-yakuake --session ID --preview` for a read-only review, or omit `--preview` to approve selection from an interactive terminal. TermRecall pins the Yakuake connection through approval. Selection changes the active tab inside the running app. This requires the system PyGObject bindings with Gio.
+
 ## Gemini CLI, Copilot CLI, and Aider history
 
 - **Gemini CLI** reads the active `GEMINI_CLI_HOME` profile and uses the native project registry or an unambiguous ownership marker. Exact resume uses the full session UUID. Missing or ambiguous project ownership can leave a recording undiscoverable or directory-only. [Gemini session management](https://geminicli.com/docs/cli/session-management/)
@@ -402,7 +408,7 @@ With a capture service running on Linux, add this line to your `.zshrc` and open
 source "$(termrecall zsh-hook-path)"
 ```
 
-The hook captures the working directory, shell kind, and lifecycle events. Directory-only recovery of a Zsh tab in its recorded GNOME Terminal or Kitty opens interactive Zsh and reports a missing Zsh executable. Approved command replay and native agent resume in the recorded GNOME Terminal or Kitty run in the saved directory and open interactive Zsh when the command exits. Zsh shell capture starts at that interactive prompt. Remove the line to opt out of future Zsh sessions.
+The hook captures the working directory, shell kind, and lifecycle events. Directory-only recovery of a Zsh tab in its recorded GNOME Terminal or Kitty opens interactive Zsh and reports a missing Zsh executable. Approved replay and native agent resume run in the saved directory. TermRecall records the approved command while it is active, then the interactive Zsh hook takes over when the prompt opens. Remove the source line to opt out of capture for future interactive Zsh sessions.
 
 ## Save an explicit GNOME Terminal title or profile
 

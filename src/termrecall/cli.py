@@ -103,6 +103,8 @@ def build_parser() -> argparse.ArgumentParser:
     observation.add_argument("--watch", type=int, metavar="SECONDS",
                              help="collect in the foreground at intervals of 5 to 3600 seconds")
     observation.add_argument("--previous-boot", action="store_true", help="read the last automatic agent and TTY observation from an earlier boot")
+    agents.add_argument("--bind-t3", action="store_true",
+                        help="store verified T3 bindings after each --collect or --watch sample")
     commands.add_parser("snapshot", help="synchronously save current state")
     commands.add_parser("pi-extension-path", help="print the installed Pi capture extension path")
     commands.add_parser("omp-extension-path", help="print the installed Oh My Pi capture extension path")
@@ -537,9 +539,21 @@ def _t3_bindings(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> in
     return EXIT_OK
 
 
-def _watch_agent_observations(interval: int) -> int:
+def _collect_agent_observation(bind_t3: bool, stderr: TextIO) -> int:
     from termrecall.agent_snapshot import collect_observation
 
+    observation = collect_observation()
+    if bind_t3:
+        from termrecall.t3_binding import bind_observation
+
+        result = bind_observation(observation)
+        if not result.persisted:
+            print(f"observation saved; T3 binding failed: {result.error}", file=stderr)
+            return EXIT_WARNING
+    return EXIT_OK
+
+
+def _watch_agent_observations(interval: int, bind_t3: bool, stderr: TextIO) -> int:
     stopped = False
 
     def stop(_signum, _frame):
@@ -551,7 +565,7 @@ def _watch_agent_observations(interval: int) -> int:
         for signum in (signal.SIGINT, signal.SIGTERM):
             handlers[signum] = signal.signal(signum, stop)
         while not stopped:
-            collect_observation()
+            _collect_agent_observation(bind_t3, stderr)
             deadline = time.monotonic() + interval
             while not stopped and (remaining := deadline - time.monotonic()) > 0:
                 time.sleep(min(remaining, 1.0))
@@ -1962,7 +1976,7 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
     if args.command == "agents":
         from termrecall.agent_inventory import live_agent_instances
         from termrecall.agent_snapshot import (
-            collect_observation, load_observation, observation_path, previous_boot_observation, save_observation,
+            load_observation, observation_path, previous_boot_observation, save_observation,
         )
         from termrecall.lifecycle_fs import ConcurrentLifecycleChange, UnsafeLifecyclePath
         from termrecall.paths import read_boot_id
@@ -1973,14 +1987,16 @@ def run(argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> i
         if args.watch is not None and not 5 <= args.watch <= 3600:
             print("--watch interval must be between 5 and 3600 seconds", file=stderr)
             return EXIT_REFUSED
+        if args.bind_t3 and not (args.collect or args.watch is not None):
+            print("--bind-t3 requires --collect or --watch", file=stderr)
+            return EXIT_REFUSED
         options = {"extra_process_names": args.process_name} if args.process_name else {}
         snapshot = None
         try:
             if args.collect:
-                collect_observation()
-                return EXIT_OK
+                return _collect_agent_observation(args.bind_t3, stderr)
             if args.watch is not None:
-                return _watch_agent_observations(args.watch)
+                return _watch_agent_observations(args.watch, args.bind_t3, stderr)
             if args.previous_boot:
                 snapshot = previous_boot_observation()
                 if snapshot is None:

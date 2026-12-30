@@ -968,18 +968,25 @@ class SqliteStateReaderTests(BindingFixture):
     def test_end_to_end_against_the_synthetic_state_directory(self):
         self.write_environment_id()
         self.write_state_db([(THREAD_A, None, None), (THREAD_B, "2026-12-01T00:00:00Z", None)])
-        self.write_process(4242, start=987654, thread_id=THREAD_A)
-        self.write_process(4243, start=987655, thread_id=THREAD_B)
+        self.write_process(4242, ppid=100, start=987654, thread_id=THREAD_A)
+        self.write_process(4243, ppid=100, start=987655, thread_id=THREAD_B)
+        self.write_process(4244, start=987656, thread_id=THREAD_A)
+        self.write_process(100)
+        lock = self.t3 / "server-owner.sqlite"
+        lock.touch()
+        metadata = lock.stat()
+        identifier = f"{os.major(metadata.st_dev):02x}:{os.minor(metadata.st_dev):02x}:{metadata.st_ino}"
+        (self.proc / "locks").write_text(f"1: POSIX ADVISORY WRITE 100 {identifier} 1073741824 1073742335\n")
 
         result = bind_observation(
-            snapshot([row(4242, 987654), row(4243, 987655)]), path=self.path,
+            snapshot([row(4242, 987654), row(4243, 987655), row(4244, 987656)]), path=self.path,
             evidence_reader=lambda pid: linux_process_evidence(pid, self.proc),
-            state_reader=SqliteT3State(self.t3), current_boot_id=BOOT, now=NOW,
+            state_reader=SqliteT3State(self.t3, proc_root=self.proc), current_boot_id=BOOT, now=NOW,
         )
 
         self.assertEqual(len(result.bindings), 1)
         self.assertEqual(result.bindings[0].reference, T3ThreadReference(ENVIRONMENT, THREAD_A))
-        self.assertEqual(self.reasons(result), [RefusalReason.THREAD_ENDED])
+        self.assertEqual(self.reasons(result), [RefusalReason.THREAD_ENDED, RefusalReason.PROVIDER_ORIGIN_UNVERIFIED])
 
 
 class RuleShapeTests(unittest.TestCase):
